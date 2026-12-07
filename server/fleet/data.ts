@@ -208,20 +208,24 @@ const POLICIES: Record<string, Policy> = {
     read: (c, rows) => rows.filter((r) => r.user_id === c.who.sub),
   },
   members: {
-    // Who's in the tenant is the owner's call. The owner's own row can't be
-    // changed here: a tenant without an owner can't be managed at all.
-    write: "owner",
+    // The owner decides who manages. A manager may add, and remove, viewers
+    // only, so they can't raise anyone to their own level or demote a peer.
+    // The owner's own row can't be changed here: a tenant without an owner
+    // can't be managed at all.
+    write: "manager",
     columns: ["email", "role"],
     matchOn: ["email", "user_id"],
     enums: { role: ["viewer", "manager"] },
     read: (c, rows) => (atLeast(c.role, "manager") ? rows : []),
-    check: (_c, row, existing) => {
+    check: (c, row, existing) => {
       if (existing?.role === "owner") throw new HttpError(400, "The owner's membership can't be changed")
+      if (c.role !== "owner" && (row.role !== "viewer" || (existing && existing.role !== "viewer"))) throw new HttpError(403, "Only the owner can add or change a manager")
       if (row.email) row.email = String(row.email).trim().toLowerCase()
       if (!/^[^@\s]+@[^@\s]+$/.test(String(row.email || existing?.email || ""))) throw new HttpError(400, "A member needs an email address")
     },
-    beforeDelete: async (_c, rows) => {
+    beforeDelete: async (c, rows) => {
       if (rows.some((r) => r.role === "owner")) throw new HttpError(400, "The owner's membership can't be removed")
+      if (c.role !== "owner" && rows.some((r) => r.role !== "viewer")) throw new HttpError(403, "Only the owner can remove a manager")
     },
   },
   grants: {

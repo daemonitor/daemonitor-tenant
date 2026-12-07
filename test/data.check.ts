@@ -99,8 +99,19 @@ assert.deepEqual((await list(viewer, "views")).map((v: any) => v.name), ["mine"]
 await refused(update(mgr, "views", mine.id, { name: "hijack" }), /Not found/)
 await remove(viewer, "views", { id: mine.id })
 
-// members and grants: the owner's call; the owner's own row is fixed
-await refused(insert(mgr, "members", { email: "new@x.test", role: "viewer" }), /the owner can change/)
+// members: a manager adds and removes viewers only; the owner's own row is fixed
+await refused(insert(viewer, "members", { email: "v@x.test", role: "viewer" }), /manager or above/)
+await refused(insert(mgr, "members", { email: "m@x.test", role: "manager" }), /Only the owner can add or change a manager/)
+const [byMgr] = await insert(mgr, "members", { email: "V@X.test", role: "viewer" })
+assert.equal(byMgr.role, "viewer")
+await refused(update(mgr, "members", byMgr.id, { role: "manager" }), /Only the owner/)
+const mgrRow = (await db.from("members").select("id").eq("user_id", "u-mgr").single()).data
+await refused(update(mgr, "members", mgrRow.id, { role: "viewer" }), /Only the owner/)
+await refused(remove(mgr, "members", { user_id: "u-mgr" }), /Only the owner can remove a manager/)
+await refused(remove(mgr, "members", { user_id: "u-owner" }), /can't be removed/)
+assert.equal((await remove(mgr, "members", { email: "v@x.test" })).deleted, 1)
+// grants stay the owner's call
+await refused(insert(mgr, "grants", { resource_type: "system", resource_id: sys, grantee_email: "a@b.c" }), /the owner can change/)
 const [added] = await insert(owner, "members", { email: "New@X.test", role: "manager" })
 assert.equal(added.email, "new@x.test")
 await refused(insert(owner, "members", { email: "boss@x.test", role: "owner" }), /role must be one of/)
