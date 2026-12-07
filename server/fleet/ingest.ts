@@ -112,7 +112,8 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
         // the dedup guard. Cases push individual findings here; each becomes its
         // own notification keyed by a stable fingerprint (`key`) so distinct
         // issues coexist and re-alert only after the previous one has resolved.
-        type Finding = { key: string; type: "info" | "warning" | "error"; title: string; message: string; detail?: Record<string, string | string[]> }
+        // `hold`: page only if the previous report was bad too (see the notify loop).
+        type Finding = { key: string; type: "info" | "warning" | "error"; title: string; message: string; detail?: Record<string, string | string[]>; hold?: boolean }
         const findings: Finding[] = []
         const addFinding = (f: Finding) => {
             if (findings.length < 50 && !findings.some((x) => x.key === f.key)) findings.push(f)
@@ -224,7 +225,7 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                 if (body.error) {
                     systemStatus = "error"
                     statusReason = String(body.error).slice(0, 120)
-                    addFinding({ key: `web:down:${label}`, type: "error", title: `${system.name}: ${label} unreachable`, message: statusReason })
+                    addFinding({ key: `web:down:${label}`, type: "error", title: `${system.name}: ${label} unreachable`, message: statusReason, hold: true })
                 } else if (body.hasAnyUnexpectedStrings === true) {
                     systemStatus = "error"
                     statusReason = iocMatches.length
@@ -261,7 +262,7 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                     statusReason = body.origin.error
                         ? `Origin unreachable: ${String(body.origin.error).slice(0, 100)}`
                         : `Origin check failed (HTTP ${body.origin.status ?? "—"})`
-                    addFinding({ key: `web:origin-down:${label}`, type: "warning", title: `${system.name}: origin issue · ${label}`, message: statusReason })
+                    addFinding({ key: `web:origin-down:${label}`, type: "warning", title: `${system.name}: origin issue · ${label}`, message: statusReason, hold: true })
                 } else {
                     // Name the site and the number: "Website response time is
                     // high" on a client that watches twenty sites says nothing.
@@ -1127,7 +1128,17 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
             await resolveClearedFindings(ctx, client, system, dataType, uniqueId, findings.map((f) => f.key))
         }
         if (findings.length) {
+            // An unreachable site waits one report, like the legacy path below.
+            // A single failed fetch ("fetch failed", a timeout) almost always
+            // passes on the next check a minute later, and paged anyway. The
+            // service row is already red; only the alert waits. Content
+            // findings (IOC, defacement) still page on first sight.
+            const wasBad = prevStatus != null && prevStatus !== "online"
             for (const f of findings) {
+                if (f.hold && !wasBad) {
+                    console.log(`update: ${uniqueId} ${f.key} first seen, holding the alert for one report`)
+                    continue
+                }
                 await notify(ctx, {
                     client,
                     system,

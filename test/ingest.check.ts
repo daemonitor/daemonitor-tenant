@@ -75,6 +75,19 @@ assert.deepEqual((await open()).map((r: any) => r.source_detail), ["web:fail:sho
 await report("web", "web-shop", { name: "shop", ok: true, responseTime: 120 })
 assert.equal((await open()).length, 0)
 
+// an unreachable site waits one report: a single failed fetch never pages
+const before = pushed.length
+await report("web", "web-blip", { name: "blip", ok: true, status: 200 })
+await report("web", "web-blip", { name: "blip", ok: false, status: 0, error: "fetch failed" })
+assert.equal((await open()).length, 0, "first failure is held")
+await report("web", "web-blip", { name: "blip", ok: true, status: 200 })
+assert.equal(pushed.length, before, "a blip pages nobody")
+await report("web", "web-blip", { name: "blip", ok: false, status: 0, error: "fetch failed" })
+await report("web", "web-blip", { name: "blip", ok: false, status: 0, error: "fetch failed" })
+assert.deepEqual((await open()).map((r: any) => r.source_detail), ["web:down:blip"], "second failure in a row alerts")
+await report("web", "web-blip", { name: "blip", ok: true, status: 200 })
+assert.equal((await open()).length, 0)
+
 // history rows written per report, current state upserted to one row
 const { count: hist } = await db.from("client_state_history").select("*", { count: "exact", head: true }).eq("unique_id", "docker-app")
 assert.equal(hist, 8)
