@@ -67,6 +67,13 @@ const OPS: Record<string, (c: ops.OpCtx, a: any) => unknown> = {
     if (!c.scope?.all) throw new HttpError(404, "Not found")
     return true
   },
+  // The page's Inspect and Request indexing buttons: reading Google's verdict is
+  // for anyone who can open the tenant, asking Google to crawl is for managers.
+  googleRead: scoped(() => true),
+  googleWrite: (c) => {
+    if (!c.who || !c.scope || !atLeast(c.role, "manager")) throw new HttpError(403, "Only a manager or above can ask Google to crawl")
+    return true
+  },
   "external.fleet": scoped((db, scope) => external.fleet(db, scope)),
   "external.fleetSystem": scoped((db, scope, _c, a) => external.fleetSystem(db, scope, String(a.systemId))),
   "external.systems": scoped((db, scope) => external.systems(db, scope)),

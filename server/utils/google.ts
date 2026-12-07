@@ -10,7 +10,8 @@ import { runOp } from "./op"
 
 const fail = (statusCode: number, message: string) => createError({ statusCode, message })
 
-export async function google(event: H3Event, op: string, q: Record<string, any>) {
+/** `writeCheck` gates publish: a manage key for MCP, a manager's session for the page. */
+export async function google(event: H3Event, op: string, q: Record<string, any>, writeCheck = () => runOp(event, "listKeys", {}, "manage-key")) {
   const env = event.context.cloudflare.env as any
   if (!env.GOOGLE_SERVICE_ACCOUNT_JSON) throw fail(501, "Google is not configured on this tenant: set the GOOGLE_SERVICE_ACCOUNT_JSON secret")
   const key = parseKey(env.GOOGLE_SERVICE_ACCOUNT_JSON)
@@ -25,7 +26,7 @@ export async function google(event: H3Event, op: string, q: Record<string, any>)
       case "publish": {
         // The only tool that writes outside daemonitor, so it takes a manage key
         // and stays inside the configured property.
-        await runOp(event, "listKeys", {}, "manage-key")
+        await writeCheck()
         if (!env.GSC_SITE || !inProperty(url, env.GSC_SITE)) throw fail(400, `submit_url only takes URLs inside ${env.GSC_SITE || "the GSC_SITE property, which is not set"}`)
         const type: NotifyType = q.type === "URL_DELETED" ? "URL_DELETED" : "URL_UPDATED"
         return { type, ...(await publishUrl(await accessToken(key, [SCOPES.indexing]), url, type)) }
