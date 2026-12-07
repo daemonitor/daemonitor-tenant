@@ -88,7 +88,7 @@ const POLICIES: Record<string, Policy> = {
   groups: {
     write: "manager",
     columns: ["name", "description", "cf_zone", "color", "sort", "kind"],
-    enums: { kind: ["website", "application", "blank"] },
+    enums: { kind: ["website", "application", "blank", "seo"] },
     stamp: owner,
     order: [["sort", true], ["name", true]],
     read: (c, rows) => {
