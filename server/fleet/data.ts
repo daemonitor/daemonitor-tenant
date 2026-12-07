@@ -229,14 +229,20 @@ const POLICIES: Record<string, Policy> = {
     },
   },
   grants: {
-    write: "owner",
+    // Like members: a manager may share a system or group as viewer only, and
+    // remove only viewer shares. Manager shares are the owner's call.
+    write: "manager",
     columns: ["resource_type", "resource_id", "grantee_email", "role"],
     enums: { resource_type: ["system", "group"], role: ["viewer", "manager"] },
     read: (c, rows) => (atLeast(c.role, "manager") ? rows : []),
-    check: async (c, row) => {
+    check: async (c, row, existing) => {
+      if (c.role !== "owner" && ((row.role ?? "viewer") !== "viewer" || (existing && existing.role !== "viewer"))) throw new HttpError(403, "Only the owner can share as manager")
       row.grantee_email = String(row.grantee_email || "").trim().toLowerCase()
       if (!/^[^@\s]+@[^@\s]+$/.test(row.grantee_email)) throw new HttpError(400, "A grant needs an email address")
       await exists(c.db, row.resource_type === "group" ? "groups" : "systems", row.resource_id, row.resource_type)
+    },
+    beforeDelete: async (c, rows) => {
+      if (c.role !== "owner" && rows.some((r) => r.role !== "viewer")) throw new HttpError(403, "Only the owner can remove a manager share")
     },
   },
 }
