@@ -21,12 +21,13 @@ export default defineEventHandler(async (event) => {
   const call: Call = (path, query = {}) => {
     const g = path.match(/^\/api\/google\/(inspect|publish|metadata)$/)
     if (g) return google(event, g[1], query)
-    const [, kind, id, sub] = path.match(/^\/api\/external\/(fleet|systems|incidents|groups)(?:\/([^/]+))?(?:\/(history|events))?$/) || []
+    const [, kind, id, sub] = path.match(/^\/api\/external\/(fleet|systems|incidents|groups)(?:\/([^/]+))?(?:\/(history|events|suspects))?$/) || []
     const q = Object.fromEntries(Object.entries(query).filter(([, v]) => v !== undefined))
     const name =
       kind === "fleet" ? (id ? "external.fleetSystem" : "external.fleet")
       : kind === "systems" && id && sub === "history" ? "external.history"
       : kind === "systems" && id && sub === "events" ? "external.events"
+      : kind === "systems" && id && sub === "suspects" ? "external.suspects"
       : kind === "incidents" ? "external.incidents"
       : kind === "groups" ? "external.groups"
       : null
