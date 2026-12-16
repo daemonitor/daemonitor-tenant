@@ -22,6 +22,7 @@ const INSTRUCTIONS = `daemonitor monitors hosts, containers, websites, office ne
 Start with fleet_status: it lists every problem across the fleet with its reason.
 Levels: ok, warn, crit, standby (correctly idle, e.g. a cluster follower). A service that stopped reporting is crit with an OFFLINE status.
 Use get_system for one host's services, get_service_history for a trend, list_events for a system's past alerts, list_incidents for the operator's own write-ups.
+suspect_networks reads a Cloudflare zone's suspect-network reports: networks that load pages but rarely open articles. Each report covers the 24h before it; a network's share is of that zone's served HTML pages.
 Where the tenant holds a Google service account: inspect_url asks Search Console whether Google indexed a page, submit_url sends an Indexing API notification, indexing_history reads what Google recorded of past submits. A 200 from submit_url does not mean Google will crawl; inspect_url later is the check.
 Through daemonitor.com this covers every account you can open: \`account\` names the one a row came from, and \`unreachable\` lists accounts that didn't answer.`
 
@@ -60,6 +61,58 @@ function findSystem(fleet: any, ref: string) {
   const want = String(ref || "").trim().toLowerCase()
   const systems: any[] = fleet?.systems || []
   return systems.find((s) => s.id === ref) || systems.find((s) => String(s.name).toLowerCase() === want)
+}
+
+/**
+ * A zone's suspect reports cut down for an agent. The raw reports are one per
+ * worker run (every few minutes) with fingerprints, megabytes a month; this
+ * keeps the latest report whole, one line a day, and each network's dates.
+ */
+export function summarizeSuspects(samples: any[], days: number, now = Date.now()) {
+  const since = now - days * 86_400_000
+  const list = samples.filter((x) => x && typeof x.at === "number" && x.at >= since).sort((a, b) => a.at - b.at)
+  if (!list.length) return { reports: 0, latest: null, daily: [], networks: [] }
+  const r3 = (n: any) => (typeof n === "number" ? Math.round(n * 1000) / 1000 : undefined)
+  const last = list[list.length - 1]
+  const latest = {
+    at: new Date(last.at).toISOString(),
+    share: r3(last.share),
+    suspects: (last.suspects || []).map((x: any) => ({
+      asn: x.asn, name: x.name, pages: x.pages, share: r3(x.share), articleShare: r3(x.articleShare),
+      baselineShare: r3(x.baselineShare), growth: x.growth ?? undefined, isNew: !!x.isNew,
+      agents: (x.fingerprint?.agents || []).map(([ua, f]: [string, number]) => ({ agent: String(ua).slice(0, 160), share: f })),
+      paths: (x.fingerprint?.paths || []).map(([p, f]: [string, number]) => ({ path: String(p).slice(0, 120), share: f })),
+      hoursActive: (x.fingerprint?.hours || []).length || undefined,
+    })),
+  }
+  const byDay = new Map<string, any[]>()
+  for (const x of list) {
+    const d = new Date(x.at).toISOString().slice(0, 10)
+    if (!byDay.has(d)) byDay.set(d, [])
+    byDay.get(d)!.push(x)
+  }
+  const daily = [...byDay].map(([day, xs]) => {
+    const shares = xs.map((x) => Number(x.share) || 0).sort((a, b) => a - b)
+    const peak = new Map<number, { asn: number; name: string; share: number }>()
+    for (const x of xs) for (const y of x.suspects || []) {
+      if ((peak.get(y.asn)?.share ?? -1) < y.share) peak.set(y.asn, { asn: y.asn, name: y.name, share: r3(y.share)! })
+    }
+    return {
+      day, reports: xs.length, maxShare: r3(shares[shares.length - 1]), medianShare: r3(shares[shares.length >> 1]),
+      top: [...peak.values()].sort((a, b) => b.share - a.share).slice(0, 5),
+    }
+  })
+  const nets = new Map<number, any>()
+  for (const x of list) for (const y of x.suspects || []) {
+    const n = nets.get(y.asn) || { asn: y.asn, name: y.name, firstSeen: x.at, lastSeen: x.at, reports: 0, peakShare: 0 }
+    n.lastSeen = x.at; n.reports++; n.peakShare = Math.max(n.peakShare, Number(y.share) || 0)
+    nets.set(y.asn, n)
+  }
+  const networks = [...nets.values()].sort((a, b) => b.peakShare - a.peakShare).map((n) => ({
+    ...n, firstSeen: new Date(n.firstSeen).toISOString(), lastSeen: new Date(n.lastSeen).toISOString(),
+    peakShare: r3(n.peakShare), inLatest: (last.suspects || []).some((y: any) => y.asn === n.asn),
+  }))
+  return { reports: list.length, latest, daily, networks }
 }
 
 class ToolError extends Error {}
@@ -105,6 +158,21 @@ export const TOOLS = [
         limit: { type: "number", description: "Number of samples, default 60, maximum 240." },
       },
       required: ["system", "service"],
+    },
+    annotations: readOnly,
+  },
+  {
+    name: "suspect_networks",
+    title: "Suspect networks",
+    description: "A Cloudflare zone's suspect networks: networks that load pages but rarely open articles (bots, proxy fleets, uptime checkers). The latest report with each network's share, article share, share over its prior week, and top user agents and paths; one line a day over the range; and when each network was first and last flagged. Only zones whose plan can group traffic by network have reports.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        zone: { type: "string", description: "The zone's service name (e.g. archpaper.com) or id." },
+        system: { type: "string", description: "System name or id, when the zone name is on more than one system." },
+        days: { type: "number", description: "How far back the daily lines and first-seen dates go: 7 (default) or 30." },
+      },
+      required: ["zone"],
     },
     annotations: readOnly,
   },
@@ -253,6 +321,27 @@ async function runTool(name: string, args: any, call: Call): Promise<unknown> {
       const limit = Math.min(Math.max(Number(args.limit) || 60, 1), 240)
       const h = await call(`/api/external/systems/${sys.id}/history`, { state: svc.id, limit })
       return { system: sys.name, service: svc.name, label: h.label, unit: h.unit, points: h.points, ...(h.cpu?.length ? { cpu: h.cpu, mem: h.mem } : {}) }
+    }
+
+    case "suspect_networks": {
+      const fleet = await call("/api/external/fleet")
+      const want = String(args.zone || "").trim().toLowerCase()
+      let systems: any[] = fleet.systems || []
+      if (args.system) {
+        const one = findSystem(fleet, args.system)
+        if (!one) throw new ToolError(`No system named "${args.system}".`)
+        systems = [one]
+      }
+      const zones = systems.flatMap((sys) => (sys.services || [])
+        .filter((s: any) => (s.plugins || []).includes("cloudflare-domain"))
+        .map((s: any) => ({ sys, s })))
+      const hits = zones.filter(({ s }) => s.id === args.zone || String(s.name).toLowerCase() === want)
+      if (hits.length > 1) throw new ToolError(`"${args.zone}" is on ${hits.length} systems: ${hits.map(({ sys }) => `${sys.name} (${sys.account || sys.id})`).join(", ")}. Pass system.`)
+      if (!hits.length) throw new ToolError(`No Cloudflare zone "${args.zone}". Zones: ${zones.map(({ s }) => s.name).join(", ") || "none"}`)
+      const { sys, s: zone } = hits[0]
+      const days = Number(args.days) === 30 ? 30 : 7
+      const r = await call(`/api/external/systems/${sys.id}/suspects`, { state: zone.id, range: `${days}d` })
+      return { zone: zone.name, system: sys.name, ...(sys.account ? { account: sys.account } : {}), ...summarizeSuspects(r.samples || [], days) }
     }
 
     case "list_incidents": {

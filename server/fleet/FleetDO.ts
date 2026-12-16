@@ -80,6 +80,12 @@ const OPS: Record<string, (c: ops.OpCtx, a: any) => unknown> = {
   "external.system": scoped((db, scope, _c, a) => external.system(db, scope, String(a.systemId))),
   "external.events": scoped((db, scope, _c, a) => external.events(db, scope, String(a.systemId), a)),
   "external.history": scoped((db, scope, _c, a) => external.history(db, scope, String(a.systemId), String(a.state || ""), a.limit)),
+  // The detail view's suspect reports, for MCP's suspect_networks. Same visibility check as the view.
+  "external.suspects": scoped(async (db, scope, _c, a) => {
+    const r = await suspects(db, scope, String(a.state || ""), a.range === "30d" ? "30d" : "7d")
+    if (r.systemId !== String(a.systemId)) throw new HttpError(404, "Service not found")
+    return { samples: r.samples }
+  }),
   "external.groups": scoped(async (db, scope, c) => {
     const { data } = await db.from("grants").select("resource_id").eq("grantee_id", c.who!.sub).eq("resource_type", "group")
     return external.groups(db, scope, new Set((data || []).map((g: any) => g.resource_id)))
