@@ -21,7 +21,7 @@ npx wrangler secret put CLAIM_CODE     # any long random string; you type it onc
 pnpm run deploy
 ```
 
-Then sign in at [daemonitor.com](https://daemonitor.com), choose **Add deployment**, and give it your tenant's URL and the claim code. The tenant takes you as its owner and accepts no second claim.
+Then sign in at [daemonitor.com](https://daemonitor.com) and click **Add system**. With no tenant yet, it asks for your tenant's URL and the claim code. The tenant takes you as its owner and accepts no second claim.
 
 ## Update
 
@@ -37,7 +37,7 @@ pnpm run deploy
 
 ```sh
 pnpm check          # the checks in test/
-pnpm dev            # wrangler dev; set DAEMONITOR_ISSUER and CLAIM_CODE in .dev.vars
+pnpm dev            # wrangler dev; set DAEMONITOR_ISSUER, CLAIM_CODE and APP_ORIGINS (your local app's origin, for CORS) in .dev.vars
 ```
 
 `vendor/` holds modules shared with the daemonitor app (cluster evaluation, the fleet adapter, Slack and webhook delivery). They come from the daemonitor monorepo through `scripts/sync-shared.sh`; edit them there.
