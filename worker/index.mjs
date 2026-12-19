@@ -4,6 +4,7 @@
 import app from "../.output/server/index.mjs"
 import { upgradeLive } from "../server/fleet/live.ts"
 import { preflight, withCors } from "./cors.mjs"
+import { quiet } from "./quiet.mjs"
 export { FleetDO } from "../server/fleet/FleetDO.ts"
 
 export default {
@@ -13,6 +14,6 @@ export default {
     if (new URL(request.url).pathname === "/api/live") {
       return upgradeLive(request, env, env.FLEET.get(env.FLEET.idFromName("fleet")))
     }
-    return withCors(request, env, await app.fetch(request, env, ctx))
+    return withCors(request, env, await quiet(await app.fetch(request, env, ctx)))
   },
 }
