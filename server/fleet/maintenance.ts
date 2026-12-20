@@ -89,6 +89,24 @@ const INTERN_MIN = 200
 const PART_BYTES = 6 * 1024 * 1024
 const PAGE_ROWS = 500
 
+/**
+ * Cut buffered gzip output into upload parts of exactly `size` bytes, because
+ * R2 rejects a multipart upload whose non-trailing parts differ in length.
+ * Whatever is left over stays pending, unless this is the last call.
+ */
+export function cutParts(pending: Uint8Array[], size: number, last: boolean): { full: Uint8Array[]; rest: Uint8Array[] } {
+  const total = pending.reduce((n, c) => n + c.length, 0)
+  if (!total || (!last && total < size)) return { full: [], rest: pending }
+  const all = new Uint8Array(total)
+  let at = 0
+  for (const c of pending) { all.set(c, at); at += c.length }
+  const full: Uint8Array[] = []
+  let from = 0
+  while (total - from >= size) { full.push(all.subarray(from, from + size)); from += size }
+  if (from < total && last) return { full: [...full, all.subarray(from)], rest: [] }
+  return { full, rest: from < total ? [all.subarray(from)] : [] }
+}
+
 /** Compact JSON with sorted keys, so equal objects intern to one blob. */
 function stableText(node: any): string {
   if (Array.isArray(node)) return `[${node.map(stableText).join(",")}]`
@@ -165,15 +183,10 @@ export async function exportMonth(sql: SqlStorage, bucket: R2Bucket, account: st
     const enc = new TextEncoder()
     const parts: R2UploadedPart[] = []
     let pending: Uint8Array[] = []
-    let pendingBytes = 0
     const flush = async (last: boolean) => {
-      if (!pendingBytes || (!last && pendingBytes < PART_BYTES)) return
-      const body = new Uint8Array(pendingBytes)
-      let at = 0
-      for (const c of pending) { body.set(c, at); at += c.length }
-      pending = []
-      pendingBytes = 0
-      parts.push(await upload.uploadPart(parts.length + 1, body))
+      const { full, rest } = cutParts(pending, PART_BYTES, last)
+      pending = rest
+      for (const body of full) parts.push(await upload.uploadPart(parts.length + 1, body))
     }
     const pump = (async () => {
       const reader = gzip.readable.getReader()
@@ -181,7 +194,6 @@ export async function exportMonth(sql: SqlStorage, bucket: R2Bucket, account: st
         const { done, value } = await reader.read()
         if (done) break
         pending.push(value)
-        pendingBytes += value.length
         await flush(false)
       }
       await flush(true)

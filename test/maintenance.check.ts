@@ -4,7 +4,7 @@ import assert from "node:assert/strict"
 import { gunzipSync } from "node:zlib"
 import { freshSql } from "./sqlite"
 import { sqlClient } from "../server/fleet/db"
-import { ageOut, checkOffline, exportMonth, exportMonths, purgeClusterHistory, reapStaleServices, thinHistory } from "../server/fleet/maintenance"
+import { ageOut, checkOffline, cutParts, exportMonth, exportMonths, purgeClusterHistory, reapStaleServices, thinHistory } from "../server/fleet/maintenance"
 import { resolveArchived } from "~/utils/suspectNetworks"
 
 const MIN = 60_000, HOUR = 60 * MIN, DAY = 24 * HOUR
@@ -59,12 +59,27 @@ class FakeR2 {
     return {
       uploadPart: async (n: number, body: Uint8Array) => { parts.push({ n, body }); return { partNumber: n, etag: String(n) } },
       complete: async () => {
+        const sorted = parts.slice().sort((a, b) => a.n - b.n)
+        // R2's rule: every part but the last has the same length.
+        if (new Set(sorted.slice(0, -1).map((p) => p.body.length)).size > 1) throw new Error("All non-trailing parts must have the same length")
         const bytes = Buffer.concat(parts.sort((a, b) => a.n - b.n).map((p) => p.body))
         this.objects.set(key, { body: bytes, uploaded: new Date() })
       },
       abort: async () => { this.aborted++ },
     }
   }
+}
+// Upload parts: exactly `size` bytes each except the last, whatever the chunking.
+{
+  const chunks = [7, 3, 11, 2, 9].map((n, i) => new Uint8Array(n).fill(i + 1))
+  let pending: Uint8Array[] = [], out: Uint8Array[] = []
+  for (const c of chunks) { pending.push(c); const r = cutParts(pending, 10, false); out.push(...r.full); pending = r.rest }
+  out.push(...cutParts(pending, 10, true).full)
+  assert.deepEqual(out.map((p) => p.length), [10, 10, 10, 2])
+  assert.deepEqual(Array.from(out[0]), [1, 1, 1, 1, 1, 1, 1, 2, 2, 2])
+  assert.equal(Buffer.concat(out).length, 32)
+  assert.deepEqual(cutParts([], 10, true), { full: [], rest: [] })
+  assert.deepEqual(cutParts([new Uint8Array(4)], 10, false).full, [])
 }
 const r2 = new FakeR2()
 // October for this account: a big analytics block repeated in every report, and a small changing part
