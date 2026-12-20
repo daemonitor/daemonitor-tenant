@@ -216,9 +216,13 @@ export class FleetDO extends DurableObject {
     await run("reap", state.reap?.slice(0, 13) !== hour, () => reapStaleServices(this.db, sql, now), d.toISOString())
     await run("thin", d.getUTCHours() >= 4 && state.thin !== today, () => thinHistory(sql, now), today)
     await run("clusterPurge", d.getUTCHours() >= 4 && state.clusterPurge !== today, () => purgeClusterHistory(sql, now), today)
-    // A failed export leaves the month unstamped, so it's retried next hour, and
-    // the age-out doesn't run: rows are never deleted before they're in R2.
-    await run("archive", d.getUTCHours() >= 2 && state.archive !== month, async () => {
+    // A failed export leaves the month unstamped, and the age-out doesn't run:
+    // rows are never deleted before they're in R2. It's retried once a day, not
+    // every tick: each attempt scans the history table, and a failure retried
+    // every 5 minutes read ~2.4B rows a day in Dec 2026.
+    const archiveDue = d.getUTCHours() >= 2 && state.archive !== month && state.archiveTried !== today
+    if (archiveDue && !only) { state.archiveTried = today; await this.ctx.storage.put("jobs", state) }
+    await run("archive", archiveDue, async () => {
       const bucket = (this.env as any).ARCHIVE as R2Bucket | undefined
       if (!bucket) throw new Error("no ARCHIVE bucket bound")
       const r = await exportMonths(sql, bucket, now)
