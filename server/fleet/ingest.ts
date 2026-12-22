@@ -9,6 +9,7 @@ import { deviceFaultHeld } from "~/utils/deviceAlert"
 import { findSystemByKey } from "./keys"
 import { notify, resolveNotifications, resolveClearedFindings } from "./notify"
 import { getClusterContexts, findClusterRules, runClusterEvaluations } from "./clusters"
+import { forgeStatus, laravelStatus } from "./laravel"
 import { applyPatroniLeader, patroniStatus, lagSustained } from "./patroni"
 import { HttpError, type FleetCtx } from "./ctx"
 import type { Db } from "./db"
@@ -880,6 +881,27 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                 if (supabaseVerdict.status !== "online") {
                     systemStatus = supabaseVerdict.status
                     statusReason = (supabaseVerdict.reason || "Supabase issue").slice(0, 300)
+                }
+                break
+            }
+
+            case "laravel":
+            case "forge": {
+                // A Laravel app's own push, or a Forge server read from the
+                // Forge API. Verdicts in ./laravel.ts.
+                const verdict = dataType === "forge" ? forgeStatus(body) : laravelStatus(body)
+                if (verdict.status !== "online") {
+                    systemStatus = verdict.status
+                    statusReason = verdict.reason || null
+                }
+                // The app pushes from its own scheduler, so its push is the
+                // heartbeat: checkOffline() reads last_seen, and a scheduler
+                // that dies goes OFFLINE like an agent would.
+                if (dataType === "laravel") {
+                    await client.from("systems").update({ last_seen: new Date().toISOString() }).eq("id", system.id)
+                    // A new system stays 'pending' until something reports; only
+                    // os and cloudflare set it, and the Add system dialog waits on it.
+                    await client.from("systems").update({ status: "online" }).eq("id", system.id).eq("status", "pending")
                 }
                 break
             }
