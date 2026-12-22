@@ -894,6 +894,12 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                     systemStatus = verdict.status
                     statusReason = verdict.reason || null
                 }
+                // The app pushes from its own scheduler, so its push is the
+                // heartbeat: checkOffline() reads last_seen, and a scheduler
+                // that dies goes OFFLINE like an agent would.
+                if (dataType === "laravel") {
+                    await client.from("systems").update({ last_seen: new Date().toISOString() }).eq("id", system.id)
+                }
                 break
             }
 
