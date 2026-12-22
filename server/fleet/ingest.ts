@@ -899,6 +899,9 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                 // that dies goes OFFLINE like an agent would.
                 if (dataType === "laravel") {
                     await client.from("systems").update({ last_seen: new Date().toISOString() }).eq("id", system.id)
+                    // A new system stays 'pending' until something reports; only
+                    // os and cloudflare set it, and the Add system dialog waits on it.
+                    await client.from("systems").update({ status: "online" }).eq("id", system.id).eq("status", "pending")
                 }
                 break
             }
