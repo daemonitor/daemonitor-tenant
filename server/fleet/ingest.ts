@@ -9,6 +9,7 @@ import { deviceFaultHeld } from "~/utils/deviceAlert"
 import { findSystemByKey } from "./keys"
 import { notify, resolveNotifications, resolveClearedFindings } from "./notify"
 import { getClusterContexts, findClusterRules, runClusterEvaluations } from "./clusters"
+import { digitalOceanStatus } from "./digitalocean"
 import { forgeStatus, laravelStatus } from "./laravel"
 import { applyPatroniLeader, patroniStatus, lagSustained } from "./patroni"
 import { HttpError, type FleetCtx } from "./ctx"
@@ -881,6 +882,18 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                 if (supabaseVerdict.status !== "online") {
                     systemStatus = supabaseVerdict.status
                     statusReason = (supabaseVerdict.reason || "Supabase issue").slice(0, 300)
+                }
+                break
+            }
+
+            case "digitalocean":
+            case "digitalocean-droplet":
+            case "digitalocean-database":
+            case "digitalocean-app": {
+                const verdict = digitalOceanStatus(body)
+                if (verdict.status !== "online") {
+                    systemStatus = verdict.status
+                    statusReason = verdict.reason || null
                 }
                 break
             }

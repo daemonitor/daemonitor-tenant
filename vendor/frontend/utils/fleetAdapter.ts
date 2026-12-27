@@ -1367,6 +1367,70 @@ function mapByType(cs: CS): Mapped {
         })),
       }
     }
+    case 'digitalocean':
+    case 'digitalocean-droplet':
+    case 'digitalocean-database':
+    case 'digitalocean-app': {
+      // One row per droplet, managed database and app, read from DigitalOcean's
+      // API by the Cloudflare reporter, plus one for the account. A figure that
+      // wasn't measured is left out, so it never reads as 0%.
+      const pct = (label: string, v: unknown, level: (n: number) => Level) =>
+        typeof v === 'number' ? [metric(label, `${Math.round(v)}%`, level(v))] : []
+      const usage = [
+        ...pct('CPU', d.cpuPct, (v) => (v >= 90 ? 'warn' : 'ok')),
+        ...pct('MEM', d.memPct, (v) => (v >= (Number(d.memWarnPct) || Infinity) ? 'warn' : 'ok')),
+        ...pct('DISK', d.diskPct, (v) => (v >= (Number(d.diskCritPct) || Infinity) ? 'crit' : v >= (Number(d.diskWarnPct) || Infinity) ? 'warn' : 'ok')),
+      ]
+      const at = (kind: string, where: unknown) => (where ? `${kind} · ${where}` : kind)
+      const common = { ...base, name: d.name || 'DigitalOcean', badge: 'digitalocean' }
+      if (d.kind === 'droplet') {
+        const on = d.status === 'active'
+        return {
+          ...common,
+          kindLabel: at('Droplet', d.region),
+          disks: (Array.isArray(d.disks) ? d.disks : []).map((x: any) => ({ mount: String(x.mount || ''), fstype: '', pct: Math.round(Number(x.pct) || 0), used: Number(x.usedBytes) || 0, total: Number(x.totalBytes) || 0 })),
+          metrics: [
+            metric('POWER', on ? 'ON' : String(d.status || 'unknown').toUpperCase(), on ? 'ok' : d.status === 'new' ? 'warn' : 'crit'),
+            ...usage,
+            ...(d.vcpus ? [metric('SIZE', `${d.vcpus} CPU · ${Math.round((Number(d.memoryMb) || 0) / 102.4) / 10} GB`, 'ok')] : []),
+            ...(d.ip ? [metric('IP', String(d.ip), 'ok')] : []),
+          ],
+        }
+      }
+      if (d.kind === 'database') {
+        const engine = ({ mysql: 'MySQL', pg: 'PostgreSQL' } as Record<string, string>)[d.engine] || String(d.engine || '')
+        return {
+          ...common,
+          kindLabel: at('Database', d.region),
+          metrics: [
+            metric('STATUS', String(d.status || 'unknown').toUpperCase(), d.status === 'online' ? 'ok' : ['creating', 'resizing', 'migrating', 'forking'].includes(d.status) ? 'warn' : 'crit'),
+            ...usage,
+            ...(engine ? [metric('ENGINE', `${engine} ${d.version || ''}`.trim(), 'ok')] : []),
+            ...(d.nodes ? [metric('NODES', String(d.nodes), 'ok')] : []),
+          ],
+        }
+      }
+      if (d.kind === 'app') {
+        const phase = String(d.lastDeploy?.phase || '')
+        return {
+          ...common,
+          kindLabel: at('DigitalOcean app', d.region),
+          metrics: [
+            metric('APP', d.live ? 'LIVE' : 'NOT LIVE', d.live ? 'ok' : 'crit'),
+            ...(phase ? [metric('DEPLOY', phase === 'ERROR' ? 'FAILED' : phase.replace(/_/g, ' '), phase === 'ERROR' ? 'warn' : 'ok')] : []),
+            ...usage,
+            ...(Number(d.restarts) > 0 ? [metric('RESTARTS', String(d.restarts), 'warn')] : []),
+          ],
+        }
+      }
+      if (d.reachable === false) return { ...common, kindLabel: 'DigitalOcean', metrics: [metric('API', 'UNREACHABLE', 'crit')] }
+      return {
+        ...common,
+        kindLabel: 'DigitalOcean',
+        metrics: [metric('DROPLETS', String(d.droplets ?? '—'), 'ok'), metric('DATABASES', String(d.databases ?? '—'), 'ok'), metric('APPS', String(d.apps ?? '—'), 'ok')],
+      }
+    }
+
     case 'patroni': {
       // One card per NODE, not per cluster: each Patroni agent reports its own
       // role plus the whole member list as it sees it. The member list is what
@@ -1668,7 +1732,7 @@ export function clientStateToService(cs: CS, sys: Sys, cluster?: ClusterMemberHi
   // adsense polls every 10 min for the same reason.
   // adsense and ga4 poll every 15 minutes: allow two polls of silence.
   const staleAfter = cs.type === 'adsense' || cs.type === 'ga4' || cs.type === 'workspace' ? 1800
-    : cs.type.startsWith('cloudflare') || cs.type === 'wordpress' ? 900
+    : cs.type.startsWith('cloudflare') || cs.type.startsWith('digitalocean') || cs.type === 'wordpress' ? 900
     // A nagios check runs on its own interval: three missed runs, never under 5 min.
     : cs.type === 'nagios' ? Math.max(300, (3 * (Number(cs.data?.intervalMs) || 60000)) / 1000)
     // cost polls hourly by default: three missed polls.
