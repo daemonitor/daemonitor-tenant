@@ -142,6 +142,15 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                 : `${label}: ${String(body.error).slice(0, 140)}`
         }
 
+        // For a type whose push is its system's only sign of life: checkOffline()
+        // and the reaper read last_seen, and a new system stays 'pending' until
+        // something reports (the Add system dialog waits on it). os and
+        // cloudflare set both themselves.
+        const heartbeat = async () => {
+            await client.from("systems").update({ last_seen: new Date().toISOString() }).eq("id", system.id)
+            await client.from("systems").update({ status: "online" }).eq("id", system.id).eq("status", "pending")
+        }
+
         // Process different monitoring data types
         switch (dataType) {
             case "os":
@@ -883,6 +892,7 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                     systemStatus = supabaseVerdict.status
                     statusReason = (supabaseVerdict.reason || "Supabase issue").slice(0, 300)
                 }
+                await heartbeat()
                 break
             }
 
@@ -895,6 +905,7 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                     systemStatus = verdict.status
                     statusReason = verdict.reason || null
                 }
+                await heartbeat()
                 break
             }
 
@@ -908,14 +919,8 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                     statusReason = verdict.reason || null
                 }
                 // The app pushes from its own scheduler, so its push is the
-                // heartbeat: checkOffline() reads last_seen, and a scheduler
-                // that dies goes OFFLINE like an agent would.
-                if (dataType === "laravel") {
-                    await client.from("systems").update({ last_seen: new Date().toISOString() }).eq("id", system.id)
-                    // A new system stays 'pending' until something reports; only
-                    // os and cloudflare set it, and the Add system dialog waits on it.
-                    await client.from("systems").update({ status: "online" }).eq("id", system.id).eq("status", "pending")
-                }
+                // heartbeat: a scheduler that dies goes OFFLINE like an agent would.
+                if (dataType === "laravel") await heartbeat()
                 break
             }
 
