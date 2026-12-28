@@ -90,6 +90,17 @@ assert.equal(idle.status, "retired")
 await push({ workers: workers([]), inventory: inventory(["api", "cron", "idle"]) })
 assert.equal((await state("cf-worker-script-idle")).archived, false)
 
+// a deleted worker still in the 24h traffic stays retired, its alert closes, and
+// a worker renamed to that name brings the row back
+const erroringApi = workers([{ script: "api", requests: 20, errors: 3, recentRequests: 9, recentErrors: 1 }])
+await push({ workers: erroringApi, inventory: inventory(["api", "cron", "idle"]) })
+assert.equal((await open()).length, 1)
+await push({ workers: erroringApi, inventory: inventory(["cron", "idle"]) })
+assert.deepEqual([(await state("cf-worker-script-api")).archived, (await state("cf-worker-script-api")).status], [true, "retired"])
+assert.deepEqual(await open(), [])
+await push({ workers: workers([{ script: "api", requests: 20, errors: 0 }]), inventory: inventory(["api", "cron", "idle"]) })
+assert.deepEqual([(await state("cf-worker-script-api")).archived, (await state("cf-worker-script-api")).status], [false, "online"])
+
 // the second push's traffic for today replaced the first, without nulling probes
 const { data: day2 } = await db.from("cf_zone_daily").select("requests, probes").eq("unique_id", "cf-domain-z1").single()
 assert.equal(day2.probes, 7)

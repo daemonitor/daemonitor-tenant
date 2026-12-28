@@ -440,9 +440,16 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
                 console.log(`Seeding ${idleRows.length} deployed worker(s) with no traffic in the window`)
             }
 
+            // A deleted worker stays in byScript for a day. Writing its row again
+            // would replace the RETIRED marker reconcileInventory() looks for, so
+            // a new worker under the same name (a rename) would stay hidden.
+            const deployed = inv?.complete === true && Array.isArray(inv.scripts)
+                ? new Set(inventoryScripts.map((n: any) => String(n || '').trim()))
+                : null
+
             for (const row of [...byScript, ...idleRows]) {
                 const name = String(row?.script || '').trim()
-                if (!name) continue
+                if (!name || (deployed && !deployed.has(name))) continue
                 // Cloudflare buckets invocations it can't attribute to a script
                 // under the sentinel "__unknown__" (deleted workers, preview
                 // deployments). It counts toward the account totals but it isn't
