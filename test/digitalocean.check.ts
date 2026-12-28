@@ -34,8 +34,16 @@ assert.equal(v({ kind: "digitalocean", name: "DigitalOcean", reachable: true, er
 const db = sqlClient(freshSql())
 const { data: sys } = await db.from("systems").insert({ user_id: "owner", name: "app", slug: "app", key_hash: await hashKey("k1") }).select("id").single()
 const push = (type: string, id: string, body: any) => ingest(db, { push: async () => {} } as any, { headers: { "x-system-key": "k1", "x-unique-id": id, "x-type": type }, body, clientIp: null })
-await push("digitalocean-droplet", "do-droplet-1", { ...droplet, status: "off" })
 await push("digitalocean-app", "do-app-a", app)
+const seen = async () => (await db.from("systems").select("last_seen, status").eq("id", sys.id).single()).data
+const { last_seen, status } = await seen()
+assert.ok(last_seen, "checkOffline() and the reaper both need it")
+assert.equal(status, "online", "no longer pending")
+await push("digitalocean-droplet", "do-droplet-1", { ...droplet, status: "off" })
+await db.from("systems").update({ last_seen: null, status: "pending" }).eq("id", sys.id)
+await push("supabase", "supabase-abc", { ref: "abc", reachable: true, services: [], errors: [] })
+assert.ok((await seen()).last_seen)
+await db.from("client_states").delete().eq("unique_id", "supabase-abc")
 const { data: rows } = await db.from("client_states").select("unique_id, status, status_reason").order("unique_id")
 assert.deepEqual(rows.map((r: any) => [r.unique_id, r.status, r.status_reason]), [["do-app-a", "online", null], ["do-droplet-1", "error", "web: powered off"]])
 
