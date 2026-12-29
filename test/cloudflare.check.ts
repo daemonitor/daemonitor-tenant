@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import { sqlClient } from "../server/fleet/db"
 import { freshSql } from "./sqlite"
 import { cloudflarePush } from "../server/fleet/cloudflare"
+import { ingest } from "../server/fleet/ingest"
 import { hashKey } from "../server/fleet/keys"
 
 const sql = freshSql()
@@ -205,6 +206,53 @@ for (let i = 0; i < 2; i++) await push({ domains: [site("gone", at("gone.example
 assert.deepEqual(await details(), ["cf-site:gone|error"])
 await push({ inventory: zones("a") })
 assert.deepEqual(await details(), [])
+
+// a web check and Cloudflare's check of one site: one alert between them
+const AGENT = "sk_test_agent"
+const { data: agent } = await db.from("systems").insert({ user_id: "owner", name: "checker", slug: "checker", key_hash: await hashKey(AGENT) }).select("id").single()
+const web = (id: string, status: number, url = `https://www.${id}.example/`) => ingest(db, ctx, {
+  headers: { "x-system-key": AGENT, "x-unique-id": `web-${id}`, "x-type": "web" }, clientIp: null,
+  body: { name: id, url, status, ok: status === 200, ...(status ? {} : { error: "fetch failed" }) },
+})
+const clear = () => { told.length = 0; sent.length = 0 }
+const titles = () => told.map((t) => t.title)
+const cf = (id: string, status: number) => push({ domains: [site(id, at(`${id}.example`, status))] })
+
+// the web check tells first; Cloudflare's is recorded and says nothing, on any channel
+clear()
+await web("p", 525); await cf("p", 525); await cf("p", 525)
+assert.deepEqual(await details(), ["cf-site:p|error", "web:fail:p|error"], "both on record")
+assert.deepEqual([titles(), slack().length, hooks()], [["checker: p check failed"], 1, ["alert.raised"]])
+// and when both clear, one recovery
+await cf("p", 200); await web("p", 200)
+assert.deepEqual([await details(), titles().slice(1), hooks()], [[], ["Recovered: checker: p check failed"], ["alert.raised", "alert.resolved"]])
+
+// the other way round
+clear()
+await cf("q", 522); await cf("q", 522); await web("q", 0); await web("q", 0)
+assert.deepEqual([titles(), slack().length], [["HERETIC: q.example is down"], 1])
+// the one people heard about clears while the other still fails: they hear that one, once
+await cf("q", 200)
+await web("q", 0); await web("q", 0)
+assert.deepEqual(titles().slice(1), ["Recovered: HERETIC: q.example is down", "checker: q unreachable"])
+await web("q", 200)
+assert.equal(titles().at(-1), "Recovered: checker: q unreachable")
+
+// a www warning doesn't hush an error, and another page or subdomain is its own alert
+clear()
+for (let i = 0; i < 2; i++) await push({ domains: [site("r", at("r.example", 200), at("www.r.example", 522))] })
+await web("r", 522)
+assert.deepEqual(titles(), ["HERETIC: r.example www address is down", "checker: r check failed"])
+clear()
+await cf("t", 522); await cf("t", 522)
+await web("t", 522, "https://t.example/shop"); await web("t2", 522, "https://jobs.t.example/")
+assert.equal(told.length, 3)
+
+// someone who only gets the second system's alerts still gets theirs
+clear()
+await db.from("grants").insert({ grantee_id: "guest", grantee_email: "guest@example.com", resource_type: "system", resource_id: agent.id, role: "manager" })
+await cf("v", 522); await cf("v", 522); await web("v", 522)
+assert.deepEqual(titles(), ["HERETIC: v.example is down", "checker: v check failed"])
 globalThis.fetch = realFetch
 
 console.log("cloudflare.check: ok")

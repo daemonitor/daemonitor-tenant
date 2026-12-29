@@ -5,7 +5,7 @@
  */
 import { SENTINEL_SCRIPTS, workersIssue } from "~/server/utils/cloudflareWorkers"
 import { findSystemByKey } from "./keys"
-import { notify, notifyTogether, resolveNotifications, type NotifyInput } from "./notify"
+import { notify, notifyTogether, resolveNotifications, siteKey, type NotifyInput } from "./notify"
 import { HttpError, type FleetCtx } from "./ctx"
 import type { Db } from "./db"
 
@@ -667,6 +667,7 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
                             sourceDetail: `cf-${site.down}:${domain.id}`,
                             service: domainUniqueId,
                             serviceId: last.id,
+                            site: siteKey(`https://${domain.name || ""}/`),
                         },
                     })
                 }
