@@ -106,6 +106,39 @@ assert.deepEqual([(await state("cf-worker-script-api")).archived, (await state("
 const { data: day2 } = await db.from("cf_zone_daily").select("requests, probes").eq("unique_id", "cf-domain-z1").single()
 assert.equal(day2.probes, 7)
 
+// history leaves out the raw analytics, the current record keeps them, and only
+// daily rows whose numbers moved are written again
+{
+  const at = (back: number) => new Date(Date.now() - back * 86_400_000).toISOString().slice(0, 10)
+  const analytics = (requests: number) => ({
+    summary: { totalRequests: requests }, zones: [{ raw: "x".repeat(5000) }],
+    timeseries: [2, 1, 0].map((b) => ({ timestamp: at(b), requests: b ? 50 : requests, bandwidth: 1, threats: 0, uniques: 1 })),
+  })
+  const send = (requests: number) => {
+    const a = analytics(requests)
+    return push({ zones: { z9: { analytics: a }, summary: { total: 1 } }, domains: [zone("active", { id: "z9", analytics: a, detailedAnalytics: a, probes: { total: 3 } })] })
+  }
+  const last = async (uid: string) => (await db.from("client_state_history").select("data").eq("unique_id", uid).order("created_at", { ascending: false }).limit(1)).data[0].data
+  const days = async () => (await db.from("cf_zone_daily").select("day, requests, updated_at").eq("unique_id", "cf-domain-z9").order("day")).data
+  await send(10)
+  assert.equal((await state("cf-domain-z9")).data.domain.detailedAnalytics.timeseries.length, 3)
+  const kept = (await last("cf-domain-z9")).domain
+  assert.deepEqual([kept.analytics, kept.detailedAnalytics, kept.probes, kept.name], [{ summary: { totalRequests: 10 } }, undefined, { total: 3 }, "example.com"])
+  const account = sql.exec<{ data: string }>("select data from client_state_history where type = 'cloudflare-account' order by created_at desc limit 1").one()
+  assert.deepEqual(JSON.parse(account.data).zones, { summary: { total: 1 } })
+
+  sql.exec("update cf_zone_daily set updated_at = 'before' where unique_id = 'cf-domain-z9'")
+  await send(20)
+  const after = await days()
+  assert.deepEqual(after.map((d: any) => d.requests), [50, 50, 20])
+  assert.deepEqual(after.map((d: any) => d.updated_at === "before"), [true, true, false], "settled days are left alone")
+  // a missed or wrong day is repaired by the next push
+  sql.exec("delete from cf_zone_daily where unique_id = 'cf-domain-z9' and day = ?", at(2))
+  sql.exec("update cf_zone_daily set requests = 1 where unique_id = 'cf-domain-z9' and day = ?", at(1))
+  await send(20)
+  assert.deepEqual((await days()).map((d: any) => d.requests), [50, 50, 20])
+}
+
 const { data: s } = await db.from("systems").select("last_seen, os").eq("id", sys.id).single()
 assert.ok(s.last_seen)
 assert.equal(s.os.name, "Cloudflare")

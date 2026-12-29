@@ -148,6 +148,40 @@ function deploymentInProgress(deployment: any): boolean {
 const RETIRED = "retired"
 
 /**
+ * What history keeps of a report; the current record keeps all of it. The
+ * reporter sends each zone's raw Cloudflare response twice, and the account row
+ * carries it again on every push. Saving those with each report took a 116-zone
+ * tenant 1 GB a day, against the 10 GB a Durable Object can hold. The totals
+ * stay, and the daily numbers are in cf_zone_daily.
+ */
+export function historyData(type: string, data: any): any {
+  if (type === "cloudflare-domain" && data?.domain) {
+    const { analytics, detailedAnalytics, ...domain } = data.domain
+    const summary = analytics?.summary || detailedAnalytics?.summary
+    return { ...data, domain: summary ? { ...domain, analytics: { summary } } : domain }
+  }
+  if (type === "cloudflare-account" && data?.zones) {
+    const { zones, ...rest } = data
+    return zones.summary ? { ...rest, zones: { summary: zones.summary } } : rest
+  }
+  return data
+}
+
+/** The daily rows that aren't stored yet, or whose numbers changed. */
+async function changedDays(client: Db, systemId: string, rows: any[]): Promise<any[]> {
+  if (!rows.length) return rows
+  const { data, error } = await client.from("cf_zone_daily")
+    .select("unique_id, day, zone, requests, bandwidth, threats, uniques")
+    .eq("system_id", systemId)
+    .in("unique_id", [...new Set(rows.map((r) => r.unique_id))])
+    .gte("day", rows.reduce((min, r) => (r.day < min ? r.day : min), rows[0].day))
+  if (error) return rows
+  const text = (r: any) => JSON.stringify([r.zone, r.requests, r.bandwidth, r.threats, r.uniques])
+  const stored = new Map((data || []).map((r: any) => [`${r.unique_id}|${r.day}`, text(r)]))
+  return rows.filter((r) => stored.get(`${r.unique_id}|${r.day}`) !== text(r))
+}
+
+/**
  * Retire per-resource records whose resource no longer exists at Cloudflare.
  *
  * Detailed data arrives in modulo shards, so "absent from this push" on its own
@@ -296,7 +330,7 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
         const put = (unique_id: string, type: string, data: unknown, status: string, status_reason: string | null) => {
             const at = new Date().toISOString()
             stateRows.set(unique_id, { unique_id, system_id: system.id, type, data, status, status_reason, client_ip: clientIp, updated_at: at })
-            historyRows.push({ unique_id, system_id: system.id, type, data, status, created_at: at })
+            historyRows.push({ unique_id, system_id: system.id, type, data: historyData(type, data), status, created_at: at })
         }
 
         // Store a summary record for the account with minimal data (no projects array)
@@ -347,7 +381,7 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
             unique_id: uniqueId,
             system_id: system.id,
             type: "cloudflare-account", // Changed to differentiate from projects
-            data: summaryData,
+            data: historyData("cloudflare-account", summaryData),
             status: systemStatus,
             created_at: new Date().toISOString()
         })
@@ -768,10 +802,12 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
         // The writes, one per table, together, and the system's own row: its
         // status when the account has a problem, else that it was just seen.
         const now = new Date().toISOString()
+        // Each push repeats the last 30 days, and settled days do not change.
+        const days = await changedDays(client, system.id, [...dailyRows.values()])
         const [states, history, daily, probes] = await Promise.all([
             stateRows.size ? client.from('client_states').upsert([...stateRows.values()], { onConflict: 'unique_id, system_id' }) : null,
             historyRows.length ? client.from('client_state_history').insert(historyRows) : null,
-            dailyRows.size ? client.from('cf_zone_daily').upsert([...dailyRows.values()], { onConflict: 'system_id, unique_id, day' }) : null,
+            days.length ? client.from('cf_zone_daily').upsert(days, { onConflict: 'system_id, unique_id, day' }) : null,
             probeRows.length ? client.from('cf_zone_daily').upsert(probeRows, { onConflict: 'system_id, unique_id, day' }) : null,
             client
                 .from('systems')
