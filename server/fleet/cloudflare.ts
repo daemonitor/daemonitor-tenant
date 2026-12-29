@@ -5,7 +5,7 @@
  */
 import { SENTINEL_SCRIPTS, workersIssue } from "~/server/utils/cloudflareWorkers"
 import { findSystemByKey } from "./keys"
-import { notify, resolveNotifications } from "./notify"
+import { notify, notifyTogether, resolveNotifications, type NotifyInput } from "./notify"
 import { HttpError, type FleetCtx } from "./ctx"
 import type { Db } from "./db"
 
@@ -73,6 +73,52 @@ function trafficQualityFinding(domain: any): { level: 'warning' | 'error'; reaso
     return { level: a.level === 'error' ? 'error' : 'warning', reason: String(a.reason) }
 }
 
+// Cloudflare's own codes for "I couldn't get this page from the origin". A visitor
+// sees an error page whatever the site itself is doing. An ordinary 500 is left
+// out: the origin answered, so the site is reachable. 524 too: it connected and
+// the page was slow.
+const UNREACHABLE: Record<number, string> = {
+    520: "the origin sent a reply Cloudflare couldn't read",
+    521: "the origin refused the connection",
+    522: "the connection to the origin timed out",
+    523: "Cloudflare has no route to the origin",
+    525: "SSL handshake with the origin failed",
+    526: "the origin's SSL certificate isn't valid",
+    530: "Cloudflare couldn't find the origin",
+}
+
+type SiteDown = "site" | "www"
+
+/**
+ * Whether visitors can load the zone's site, from the reporter's own requests
+ * (site-check.js). "site" is the bare domain, or www when that is the only name
+ * the zone has. "www" is a dead www beside a working bare domain.
+ *
+ * A check that didn't finish proves nothing, so it keeps the last verdict: it
+ * can't raise an alert, and it can't clear one either.
+ */
+export function siteDown(name: string, checks: any[], prev?: SiteDown | null): { down: SiteDown; reason: string } | null {
+    const main = checks.find((c) => c.host === name) || checks[0]
+    for (const c of main ? [main, ...checks.filter((x) => x !== main)] : []) {
+        const down: SiteDown = c === main ? "site" : "www"
+        const why = UNREACHABLE[Number(c.status)]
+        const where = `${c.host === name ? "" : `${c.host}: `}`
+        if (why) return { down, reason: `${where}${c.status}, ${why}${c.at ? ` (redirected to ${c.at})` : ""}` }
+        if (c.error && prev === down) return { down, reason: `${where}still down, last check didn't finish: ${c.error}`.slice(0, 200) }
+    }
+    return null
+}
+
+/** One message for every site that went down in a push: names under their reason. */
+function sitesMessage(system: string, sites: { name: string; reason: string }[], www: boolean) {
+    const by = new Map<string, string[]>()
+    for (const s of sites) by.set(s.reason, [...(by.get(s.reason) || []), s.name])
+    return {
+        title: `${system}: ${sites.length} ${www ? "www addresses" : "sites"} down`,
+        message: [...by].map(([why, names]) => `${names.slice(0, 12).join(", ")}${names.length > 12 ? ` and ${names.length - 12} more` : ""}: ${why}`).join("\n"),
+    }
+}
+
 // Cloudflare Pages deployment states. "active"/"building"/etc. mean a build is
 // IN PROGRESS (transient, normal) — not a failure. Only genuine failed/canceled
 // stages or statuses should raise a warning.
@@ -122,10 +168,10 @@ async function reconcileInventory(
     entry: any,
     account: string,
     alias: string,
-): Promise<void> {
-    if (!entry || entry.complete !== true) return
+): Promise<string[]> {
+    if (!entry || entry.complete !== true) return []
     const present = Array.isArray(entry.ids) ? entry.ids : Array.isArray(entry.scripts) ? entry.scripts : null
-    if (!present) return
+    if (!present) return []
     const keep = new Set(present.map((v: any) => `${prefix}${v}`))
 
     // Scoped to the reporter that owns these records: several workers can push
@@ -138,15 +184,15 @@ async function reconcileInventory(
         .eq("type", type)
         .eq("data->>account", account)
         .eq("data->>alias", alias)
-    if (error || !rows) return
+    if (error || !rows) return []
 
-    const gone = rows.filter((r: any) => !keep.has(r.unique_id) && !r.archived).map((r: any) => r.id)
+    const gone = rows.filter((r: any) => !keep.has(r.unique_id) && !r.archived)
     if (gone.length) {
         console.log(`Retiring ${gone.length} ${type} record(s) no longer present at Cloudflare`)
         await client
             .from("client_states")
             .update({ archived: true, status: RETIRED, status_reason: "No longer present at Cloudflare" })
-            .in("id", gone)
+            .in("id", gone.map((r: any) => r.id))
     }
 
     // Recreated at Cloudflare — bring back only what this endpoint retired.
@@ -154,6 +200,7 @@ async function reconcileInventory(
     if (returned.length) {
         await client.from("client_states").update({ archived: false, status_reason: null }).in("id", returned)
     }
+    return gone.map((r: any) => String(r.unique_id))
 }
 
 export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflarePushRequest) {
@@ -199,10 +246,11 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
         // push, so anything deleted at Cloudflare stops being shown and anything
         // recreated is brought back and then refreshed below. Reporters older
         // than the inventory block send no `inventory` and are left alone.
+        let zonesGone: string[] = []
         if (body.inventory) {
             const invAlias = body.alias || "cloudflare"
             // Three kinds of record, none touching another's: together.
-            await Promise.all([
+            ;[, , zonesGone] = await Promise.all([
                 reconcileInventory(client, system.id, "cloudflare-project", "cf-project-", body.inventory.pages, body.account, invAlias),
                 reconcileInventory(client, system.id, "cloudflare-worker-script", "cf-worker-script-", body.inventory.workers, body.account, invAlias),
                 reconcileInventory(client, system.id, "cloudflare-domain", "cf-domain-", body.inventory.zones, body.account, invAlias),
@@ -240,6 +288,10 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
         const alerts: Parameters<typeof notify>[1][] = []
         const toResolve: Record<string, string[]> = {}
         const resolve = (source: string, detail: string) => { (toResolve[source] ||= []).push(detail) }
+        for (const uid of zonesGone) {
+            const id = uid.slice("cf-domain-".length)
+            for (const kind of ["zone", "waf", "site", "www"]) resolve("cloudflare-domain", `cf-${kind}:${id}`)
+        }
         /** A service's row and its history row, for the writes at the end. */
         const put = (unique_id: string, type: string, data: unknown, status: string, status_reason: string | null) => {
             const at = new Date().toISOString()
@@ -532,7 +584,17 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
         }
         
         // Process domain data if available
+        const sitesDown: Record<SiteDown, { input: NotifyInput; name: string; reason: string }[]> = { site: [], www: [] }
         if (body.domains && Array.isArray(body.domains)) {
+            // What the last check of each zone found, for the one-check hold below.
+            const checked = body.domains.filter((d: any) => d?.id && Array.isArray(d.site?.checks)).map((d: any) => `cf-domain-${d.id}`)
+            const lastSite = new Map<string, any>()
+            if (checked.length) {
+                const { data: prev } = await client.from("client_states")
+                    .select("id, unique_id, archived, down:data->domain->siteDown")
+                    .eq("system_id", system.id).in("unique_id", checked)
+                for (const r of (prev || []) as any[]) lastSite.set(r.unique_id, r)
+            }
             for (const domain of body.domains) {
                 if (!domain.id) continue
                 // The reporter couldn't read this zone ("Network connection
@@ -581,6 +643,37 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
                     }
                 }
                 
+                // Visitors can't load the site: outranks everything above. The row
+                // turns red at once; the alert waits for a second failed check, so
+                // one bad minute pages nobody.
+                const last = lastSite.get(domainUniqueId)
+                const siteChecked = Array.isArray(domain.site?.checks)
+                const site = zoneActive && siteChecked ? siteDown(domain.name, domain.site.checks, last?.down) : null
+                if (siteChecked) domain.siteDown = site?.down ?? null
+                if (site) {
+                    domainStatus = site.down === 'site' ? 'error' : 'warning'
+                    domainStatusReason = site.reason
+                }
+                if (site && last?.down && !last.archived) {
+                    const name = domain.name || domain.id
+                    sitesDown[site.down].push({
+                        name, reason: site.reason,
+                        input: {
+                            client, system,
+                            title: `${system.name}: ${name} ${site.down === 'site' ? 'is down' : 'www address is down'}`,
+                            message: `${name}: ${site.reason}`,
+                            type: site.down === 'site' ? 'error' : 'warning',
+                            source: 'cloudflare-domain',
+                            sourceDetail: `cf-${site.down}:${domain.id}`,
+                            service: domainUniqueId,
+                            serviceId: last.id,
+                        },
+                    })
+                }
+                if (siteChecked) {
+                    for (const kind of ['site', 'www']) if (site?.down !== kind) resolve('cloudflare-domain', `cf-${kind}:${domain.id}`)
+                }
+
                 // Create domain-specific data structure with proper nesting
                 const domainData = {
                     account: body.account,
@@ -712,6 +805,11 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
         // Alerts once the rows they describe are in; a new one is rare, so in
         // turn. Then everything that's clear closed, one query per kind.
         for (const a of alerts) await notify(ctx, a)
+        // Sites on one server go down together: one message for all of them.
+        for (const kind of ["site", "www"] as SiteDown[]) {
+            const found = sitesDown[kind]
+            await notifyTogether(ctx, found.map((f) => f.input), (fresh) => sitesMessage(system.name, found.filter((f) => fresh.includes(f.input)), kind === "www"))
+        }
         await Promise.all(Object.entries(toResolve).map(([source, details]) => resolveNotifications(ctx, client, system, source, details)))
 
         return {

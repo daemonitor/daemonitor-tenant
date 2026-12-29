@@ -9,7 +9,7 @@ import { hashKey } from "../server/fleet/keys"
 
 const sql = freshSql()
 const db = sqlClient(sql)
-const ctx = { push: async () => {} }
+const ctx: { push: (a: any) => Promise<void> } = { push: async () => {} }
 
 const KEY = "sk_test_cf"
 const { data: sys } = await db.from("systems").insert({
@@ -124,5 +124,87 @@ assert.deepEqual(await open(), [], "api left the push and its alert closed")
 await push({ workers: workers([{ script: "api", requests: 5, errors: 1, recentRequests: 5, recentErrors: 1 }]) })
 await push({ workers: workers([]) })
 assert.deepEqual((await open()).map((r: any) => r.source_detail), ["cf-worker-script-api"])
+
+// --- can visitors load the site ------------------------------------------------
+await push({ workers: workers([{ script: "api", requests: 5, errors: 0 }]) })
+assert.deepEqual(await open(), [])
+const told: any[] = []
+ctx.push = async (a: any) => { told.push(a) }
+const site = (id: string, ...checks: any[]) => ({ id, name: `${id}.example`, status: "active", site: { checks } })
+const at = (host: string, status: number) => ({ host, status })
+const details = async () => (await open()).map((r: any) => `${r.source_detail}|${r.type}`)
+const reason = async (id: string) => { const s = await state(`cf-domain-${id}`); return [s.status, s.status_reason] }
+
+// one failed check turns the row red and pages nobody; the second in a row pages
+await push({ domains: [site("a", at("a.example", 525), at("www.a.example", 525))] })
+assert.deepEqual(await reason("a"), ["error", "525, SSL handshake with the origin failed"])
+assert.deepEqual(await details(), [], "first failure is held")
+await push({ domains: [site("a", at("a.example", 200))] })
+assert.deepEqual([(await state("cf-domain-a")).status, told.length], ["online", 0], "a blip pages nobody")
+for (let i = 0; i < 3; i++) await push({ domains: [site("a", at("a.example", 525))] })
+assert.deepEqual(await details(), ["cf-site:a|error"])
+assert.deepEqual(told.map((t) => [t.event, t.title]), [["raised", "HERETIC: a.example is down"]], "one alert, once")
+// a check that didn't finish neither clears it nor raises one on a healthy site
+await push({ domains: [site("a", { host: "a.example", error: "timed out" }), site("ok", { host: "ok.example", error: "timed out" })] })
+assert.deepEqual([(await state("cf-domain-a")).status, (await state("cf-domain-ok")).status], ["error", "online"])
+assert.deepEqual(await details(), ["cf-site:a|error"])
+// a push without the check (an older reporter) doesn't clear it either
+await push({ domains: [{ id: "a", name: "a.example", status: "active" }] })
+assert.deepEqual(await details(), ["cf-site:a|error"])
+await push({ domains: [site("a", at("a.example", 200))] })
+assert.deepEqual([await details(), told.length, told[1].event], [[], 2, "resolved"])
+
+// ordinary answers aren't "down": an app error, a slow page, a firewall block, no website
+for (let i = 0; i < 2; i++) await push({ domains: [site("e", at("e.example", 500)), site("s", at("s.example", 524)), site("f", at("f.example", 403)), site("n")] })
+assert.deepEqual(await details(), [])
+for (const id of ["e", "s", "f", "n"]) assert.equal((await state(`cf-domain-${id}`)).status, "online", id)
+
+// www alone is a warning; www as the zone's only name is the site
+for (let i = 0; i < 2; i++) await push({ domains: [site("w", at("w.example", 200), at("www.w.example", 522)), site("o", at("www.o.example", 530))] })
+assert.deepEqual(await details(), ["cf-site:o|error", "cf-www:w|warning"])
+assert.match((await reason("w"))[1], /^www\.w\.example: 522,/)
+// the bare domain failing too moves it from the warning to the crit
+await push({ domains: [site("w", at("w.example", 522), at("www.w.example", 522)), site("o", at("www.o.example", 200))] })
+assert.deepEqual(await details(), ["cf-site:w|error"])
+await push({ domains: [site("w", at("w.example", 200))] })
+
+// a server failing takes its sites down together: a row each, one push, one Slack
+// message, and a webhook event each; one recovering leaves the message alone
+const sent: { to: string; body: any }[] = []
+const realFetch = globalThis.fetch
+globalThis.fetch = (async (url: any, init: any) => {
+  sent.push({ to: String(url), body: JSON.parse(init.body) })
+  return Response.json({ ok: true, channel: "C1", ts: "1.1" })
+}) as any
+await db.from("notification_channels").insert([
+  { user_id: "owner", kind: "slack", enabled: true, min_level: "error", config: { bot_token: "xoxb-test", channel_id: "C1", team_id: "T1" } },
+  { user_id: "owner", kind: "webhook", enabled: true, min_level: "error", config: { url: "https://hooks.example.com/x", secret: "whsec_test" } },
+])
+const slack = () => sent.filter((s) => s.to.includes("slack.com"))
+const hooks = () => sent.filter((s) => s.to.includes("hooks.example.com")).map((s) => s.body.event)
+told.length = 0
+const three = (status: number) => ["x1", "x2", "x3"].map((id) => site(id, at(`${id}.example`, status)))
+await push({ domains: three(522) })
+await push({ domains: three(522) })
+assert.deepEqual(await details(), ["cf-site:x1|error", "cf-site:x2|error", "cf-site:x3|error"])
+assert.equal(told.length, 1)
+assert.equal(told[0].title, "HERETIC: 3 sites down")
+assert.equal(told[0].body, "x1.example, x2.example, x3.example: 522, the connection to the origin timed out")
+assert.equal(slack().length, 1, "one Slack message")
+assert.deepEqual(hooks(), Array(3).fill("alert.raised"))
+await push({ domains: [site("x1", at("x1.example", 200))] })
+assert.equal(slack().length, 1, "the shared message isn't rewritten")
+assert.equal(told[1].title, "Recovered: HERETIC: x1.example is down")
+await push({ domains: three(200) })
+assert.deepEqual([told.length, told[2].title], [3, "HERETIC: 2 alerts recovered"])
+assert.equal(hooks().filter((e) => e === "alert.resolved").length, 3)
+
+// a zone excluded or deleted at Cloudflare takes its open alert with it
+const zones = (...ids: string[]) => ({ zones: { complete: true, ids } })
+for (let i = 0; i < 2; i++) await push({ domains: [site("gone", at("gone.example", 521))], inventory: zones("gone") })
+assert.deepEqual(await details(), ["cf-site:gone|error"])
+await push({ inventory: zones("a") })
+assert.deepEqual(await details(), [])
+globalThis.fetch = realFetch
 
 console.log("cloudflare.check: ok")

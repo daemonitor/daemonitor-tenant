@@ -75,6 +75,57 @@ export interface NotifyInput {
  * @returns true if a row was written, false if it was deduped.
  */
 export async function notify(ctx: FleetCtx, input: NotifyInput): Promise<boolean> {
+    const rec = await record(input)
+    if (rec && !rec.quiet) await deliver(ctx, input, rec)
+    return !!rec
+}
+
+/**
+ * Raise several alerts that came in together, telling people once. Each gets its
+ * own row, so each resolves on its own, and webhooks still hear about every one.
+ * Slack and push get a single message made from the alerts that are new.
+ *
+ * `metadata.grouped` marks the rows: their Slack message covers the others too,
+ * so one recovering must not rewrite it, and their recoveries push together.
+ */
+export async function notifyTogether(
+    ctx: FleetCtx,
+    inputs: NotifyInput[],
+    say: (fresh: NotifyInput[]) => { title: string; message: string },
+): Promise<void> {
+    const fresh: { input: NotifyInput; rec: Recorded }[] = []
+    for (const input of inputs) {
+        const rec = await record(input)
+        if (rec && !rec.quiet) fresh.push({ input, rec })
+    }
+    if (!fresh.length) return
+    const first = fresh[0].input
+    if (fresh.length === 1) return deliver(ctx, first, fresh[0].rec)
+
+    const { client, system } = first
+    for (const { input, rec } of fresh) {
+        const { error } = await client.from("notifications")
+            .update({ metadata: { ...(input.service ? { service: input.service } : {}), ...(input.detail ? { detail: input.detail } : {}), grouped: true } })
+            .eq("id", rec.id)
+        if (error) console.error("notify: could not mark a grouped alert:", error.message)
+        await fanOutToChannels(input, rec.title, rec.message, rec.id, "webhook")
+    }
+    const said = say(fresh.map((f) => f.input))
+    const title = said.title.slice(0, 200)
+    const message = said.message.slice(0, 500)
+    await pushAlert(ctx, client, system, {
+        event: "raised", level: first.type, title, body: message,
+        path: `/app/systems/${system.id}`,
+        tag: `${system.id}:${first.source}:group:${fresh[0].rec.id}`,
+    })
+    // No event id: the link goes to the system, and no row owns the message.
+    await fanOutToChannels(first, title, message, undefined, "slack")
+}
+
+interface Recorded { id?: string; title: string; message: string; quiet: boolean }
+
+/** Write the row unless an open one covers it (null). `quiet`: inside the cooldown, tell nobody. */
+async function record(input: NotifyInput): Promise<Recorded | null> {
     const { client, system } = input
     const title = input.title.slice(0, 200)
     const message = input.message.slice(0, 500)
@@ -106,9 +157,9 @@ export async function notify(ctx: FleetCtx, input: NotifyInput): Promise<boolean
     // condition is still true, so the next report raises it again a minute later.
     if (dupeError) {
         console.error("notify: dedupe check failed, suppressing to avoid a duplicate:", dupeError.message)
-        return false
+        return null
     }
-    if (dupe && dupe.length) return false
+    if (dupe && dupe.length) return null
 
     // Cooldown: the same alert resolved moments ago and is back. The event is
     // still recorded, so the history shows every recurrence, but nobody gets
@@ -146,27 +197,27 @@ export async function notify(ctx: FleetCtx, input: NotifyInput): Promise<boolean
         // on resolved_at is null). Another request won the race and already has
         // this alert open, which is the same outcome as the dedupe check above
         // hitting. Not an error worth logging.
-        if ((error as any)?.code === "23505") return false
+        if ((error as any)?.code === "23505") return null
         console.error("notify: failed to insert notification:", error.message)
-        return false
+        return null
     }
 
-    if (quiet) {
-        console.log(`notify: ${input.source} ${input.sourceDetail} recurred inside the cooldown, recorded without paging`)
-        return true
-    }
+    if (quiet) console.log(`notify: ${input.source} ${input.sourceDetail} recurred inside the cooldown, recorded without paging`)
+    return { id: row?.id, title, message, quiet }
+}
 
+/** Tell people about one recorded alert: push, then Slack and webhooks. */
+async function deliver(ctx: FleetCtx, input: NotifyInput, rec: Recorded): Promise<void> {
+    const { client, system } = input
     await pushAlert(ctx, client, system, {
         event: "raised",
         level: input.type,
-        title,
-        body: message,
+        title: rec.title,
+        body: rec.message,
         path: `/app/systems/${input.serviceId || system.id}`,
         tag: `${system.id}:${input.source}:${input.sourceDetail}`,
     })
-
-    await fanOutToChannels(input, title, message, row?.id)
-    return true
+    await fanOutToChannels(input, rec.title, rec.message, rec.id)
 }
 
 /**
@@ -416,7 +467,7 @@ const RESOLVED_FIELDS = "id, title, message, type, source, source_detail, metada
  */
 async function fanOutResolved(ctx: FleetCtx, client: any, system: NotifySystem, rows: any[]): Promise<void> {
     for (const row of rows) {
-        if (row.metadata?.quiet) continue
+        if (row.metadata?.quiet || row.metadata?.grouped) continue
         await pushAlert(ctx, client, system, {
             event: "resolved",
             level: row.type,
@@ -424,6 +475,18 @@ async function fanOutResolved(ctx: FleetCtx, client: any, system: NotifySystem, 
             body: `Back to OK. Was: ${row.message}`,
             path: `/app/systems/${system.id}`,
             tag: `${system.id}:${row.source}:${row.source_detail}`,
+        })
+    }
+    // Raised in one message, so what recovers together is told in one too.
+    const grouped = rows.filter((r) => r.metadata?.grouped)
+    if (grouped.length) {
+        await pushAlert(ctx, client, system, {
+            event: "resolved",
+            level: grouped[0].type,
+            title: grouped.length === 1 ? `Recovered: ${grouped[0].title}` : `${system.name}: ${grouped.length} alerts recovered`,
+            body: grouped.length === 1 ? `Back to OK. Was: ${grouped[0].message}` : grouped.map((r) => r.title).join("; "),
+            path: `/app/systems/${system.id}`,
+            tag: `${system.id}:${grouped[0].source}:${grouped[0].source_detail}`,
         })
     }
     const all = await channelsFor(client, system)
@@ -483,9 +546,9 @@ async function editSlackResolved(system: NotifySystem, rows: any[], slack: any[]
 }
 
 /** Delivery channels for everyone entitled to hear about this system, filtered by severity. */
-async function fanOutToChannels(input: NotifyInput, title: string, message: string, eventId?: string): Promise<void> {
+async function fanOutToChannels(input: NotifyInput, title: string, message: string, eventId?: string, kind?: "slack" | "webhook"): Promise<void> {
     const { client, system } = input
-    const channels = await channelsFor(client, system)
+    const channels = await channelsFor(client, system, kind)
     if (!channels.length) return
 
     const rank = RANK[input.type] ?? 1
