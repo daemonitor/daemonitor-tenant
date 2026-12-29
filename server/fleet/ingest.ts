@@ -7,7 +7,7 @@ import { supabaseStatus } from "~/server/utils/supabase"
 import { webThrottled } from "~/utils/fleet"
 import { deviceFaultHeld } from "~/utils/deviceAlert"
 import { findSystemByKey } from "./keys"
-import { notify, resolveNotifications, resolveClearedFindings } from "./notify"
+import { notify, resolveNotifications, resolveClearedFindings, siteKey } from "./notify"
 import { getClusterContexts, findClusterRules, runClusterEvaluations } from "./clusters"
 import { digitalOceanStatus } from "./digitalocean"
 import { forgeStatus, laravelStatus } from "./laravel"
@@ -115,7 +115,7 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
         // own notification keyed by a stable fingerprint (`key`) so distinct
         // issues coexist and re-alert only after the previous one has resolved.
         // `hold`: page only if the previous report was bad too (see the notify loop).
-        type Finding = { key: string; type: "info" | "warning" | "error"; title: string; message: string; detail?: Record<string, string | string[]>; hold?: boolean }
+        type Finding = { key: string; type: "info" | "warning" | "error"; title: string; message: string; detail?: Record<string, string | string[]>; hold?: boolean; site?: string }
         const findings: Finding[] = []
         const addFinding = (f: Finding) => {
             if (findings.length < 50 && !findings.some((x) => x.key === f.key)) findings.push(f)
@@ -233,10 +233,12 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                 const iocMatches: string[] = Array.isArray(body.matchedUnexpected) ? body.matchedUnexpected : []
                 const missingCanaries: string[] = Array.isArray(body.missingExpected) ? body.missingExpected : []
                 const originMatches: string[] = Array.isArray(body.origin?.matchedUnexpected) ? body.origin.matchedUnexpected : []
+                // A home page's site, so Cloudflare's own check of it doesn't alert twice.
+                const site = body.originOnly ? undefined : siteKey(body.url)
                 if (body.error) {
                     systemStatus = "error"
                     statusReason = String(body.error).slice(0, 120)
-                    addFinding({ key: `web:down:${label}`, type: "error", title: `${system.name}: ${label} unreachable`, message: statusReason, hold: true })
+                    addFinding({ site, key: `web:down:${label}`, type: "error", title: `${system.name}: ${label} unreachable`, message: statusReason, hold: true })
                 } else if (body.hasAnyUnexpectedStrings === true) {
                     systemStatus = "error"
                     statusReason = iocMatches.length
@@ -258,7 +260,7 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                 } else if (body.ok === false) {
                     systemStatus = "error"
                     statusReason = `${label} check failed (HTTP ${body.status ?? "—"})`
-                    addFinding({ key: `web:fail:${label}`, type: "error", title: `${system.name}: ${label} check failed`, message: statusReason })
+                    addFinding({ site, key: `web:fail:${label}`, type: "error", title: `${system.name}: ${label} check failed`, message: statusReason })
                 } else if (body.origin && body.origin.hasAnyUnexpectedStrings === true) {
                     systemStatus = "error"
                     statusReason = originMatches.length
@@ -1199,6 +1201,7 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                     sourceDetail: f.key,
                     service: uniqueId,
                     detail: f.detail,
+                    site: f.site,
                 })
             }
         // A clustered service is judged across its members, never on one host.

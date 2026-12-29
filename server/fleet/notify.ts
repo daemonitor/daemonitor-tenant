@@ -67,7 +67,59 @@ export interface NotifyInput {
      * a service id first, then falls back to a system id).
      */
     serviceId?: string
+    /**
+     * The website this says visitors can't load, from siteKey(). A web check and
+     * Cloudflare's check can both watch one site: whichever raises second is
+     * recorded but not sent, while the first is still open.
+     */
+    site?: string
 }
+
+/** The site a web address belongs to when it is a home page: its host, without www. Undefined for any other page. */
+export function siteKey(address: unknown): string | undefined {
+    try {
+        const u = new URL(String(address))
+        return u.pathname === "/" && !u.search && !u.port ? u.hostname.replace(/^www\./, "") : undefined
+    } catch { return undefined }
+}
+
+/**
+ * Whether people were already told this site is down by the other check, and that
+ * alert is still open. It has to be at least as severe, or a channel that only
+ * takes errors would hear about neither, and everyone this system's alert goes to
+ * has to have been told by the other's. A failed read sends the alert.
+ */
+async function alreadyTold(input: NotifyInput): Promise<boolean> {
+    if (!input.site) return false
+    const { client, system } = input
+    const { data: open, error } = await client.from("notifications")
+        .select("system_id, type, source, source_detail, metadata")
+        .eq("user_id", system.user_id).eq("metadata->>site", input.site).is("resolved_at", null)
+    if (error) return false
+    const told = (open || []).filter((r: any) => r.source !== input.source
+        && !r.metadata?.quiet && (RANK[r.type] ?? 1) >= (RANK[input.type] ?? 1))
+    for (const r of told) {
+        if (r.system_id === system.id) return true
+        const { data: grants, error: failed } = await client.from("grants").select("grantee_id, role, resource_id")
+            .eq("resource_type", "system").in("resource_id", [system.id, r.system_id]).not("grantee_id", "is", null)
+        if (failed) return false
+        const theirs = (grants || []).filter((g: any) => g.resource_id === r.system_id)
+        const missed = (grants || []).some((g: any) => g.resource_id === system.id
+            && !theirs.some((t: any) => t.grantee_id === g.grantee_id && (t.role === "manager" || g.role !== "manager")))
+        if (!missed) return true
+    }
+    return false
+}
+
+/** What an alert's row keeps beside its text. `covered`: not sent, because the other check's alert already was. */
+const metadataOf = (input: NotifyInput, marks: { quiet?: boolean; covered?: boolean; grouped?: boolean } = {}) => ({
+    ...(input.service ? { service: input.service } : {}),
+    ...(input.detail ? { detail: input.detail } : {}),
+    ...(input.site ? { site: input.site } : {}),
+    ...(marks.quiet ? { quiet: true } : {}),
+    ...(marks.covered ? { covered: true } : {}),
+    ...(marks.grouped ? { grouped: true } : {}),
+})
 
 /**
  * Raise a notification unless an unread one already covers it.
@@ -105,7 +157,7 @@ export async function notifyTogether(
     const { client, system } = first
     for (const { input, rec } of fresh) {
         const { error } = await client.from("notifications")
-            .update({ metadata: { ...(input.service ? { service: input.service } : {}), ...(input.detail ? { detail: input.detail } : {}), grouped: true } })
+            .update({ metadata: metadataOf(input, { grouped: true }) })
             .eq("id", rec.id)
         if (error) console.error("notify: could not mark a grouped alert:", error.message)
         await fanOutToChannels(input, rec.title, rec.message, rec.id, "webhook")
@@ -138,7 +190,7 @@ async function record(input: NotifyInput): Promise<Recorded | null> {
     // raised a fresh CRIT for a fault nobody had touched.
     let q = client
         .from("notifications")
-        .select("id")
+        .select("id, metadata")
         .eq("system_id", system.id)
         .eq("source", input.source)
         .is("resolved_at", null)
@@ -159,7 +211,19 @@ async function record(input: NotifyInput): Promise<Recorded | null> {
         console.error("notify: dedupe check failed, suppressing to avoid a duplicate:", dupeError.message)
         return null
     }
-    if (dupe && dupe.length) return null
+    if (dupe && dupe.length) {
+        // The other check's alert covered this one. Once that has closed and this
+        // is still failing, nobody has an open alert for it: send it now.
+        const row = dupe[0]
+        if (!row.metadata?.covered || await alreadyTold(input)) return null
+        const { error: updateError } = await client.from("notifications")
+            .update({ title, message, metadata: metadataOf(input) }).eq("id", row.id)
+        if (updateError) {
+            console.error("notify: could not send a covered alert:", updateError.message)
+            return null
+        }
+        return { id: row.id, title, message, quiet: false }
+    }
 
     // Cooldown: the same alert resolved moments ago and is back. The event is
     // still recorded, so the history shows every recurrence, but nobody gets
@@ -175,7 +239,9 @@ async function record(input: NotifyInput): Promise<Recorded | null> {
         .limit(1)
     cool = dedupeOn === "type" ? cool.eq("type", input.type) : cool.eq("source_detail", input.sourceDetail)
     const { data: recent } = await cool
-    const quiet = !!recent?.length
+    const cooling = !!recent?.length
+    const covered = !cooling && await alreadyTold(input)
+    const quiet = cooling || covered
 
     const { data: row, error } = await client.from("notifications").insert({
         user_id: system.user_id,
@@ -186,9 +252,7 @@ async function record(input: NotifyInput): Promise<Recorded | null> {
         source: input.source,
         source_detail: input.sourceDetail,
         // quiet: recorded inside the cooldown and never pushed, so its recovery isn't pushed either.
-        ...(input.service || input.detail || quiet
-            ? { metadata: { ...(input.service ? { service: input.service } : {}), ...(input.detail ? { detail: input.detail } : {}), ...(quiet ? { quiet: true } : {}) } }
-            : {}),
+        metadata: metadataOf(input, { quiet, covered }),
         read: false,
         created_at: new Date().toISOString(),
     }).select("id").single()
@@ -202,7 +266,7 @@ async function record(input: NotifyInput): Promise<Recorded | null> {
         return null
     }
 
-    if (quiet) console.log(`notify: ${input.source} ${input.sourceDetail} recurred inside the cooldown, recorded without paging`)
+    if (quiet) console.log(`notify: ${input.source} ${input.sourceDetail} ${covered ? "is already covered by the other check of this site" : "recurred inside the cooldown"}, recorded without paging`)
     return { id: row?.id, title, message, quiet }
 }
 
@@ -496,6 +560,7 @@ async function fanOutResolved(ctx: FleetCtx, client: any, system: NotifySystem, 
     const base = process.env.APP_URL?.replace(/\/$/, "")
     const delivered = new Set<string>()
     for (const row of rows) {
+        if (row.metadata?.covered) continue // its raise was never sent
         for (const ch of hooks) {
             if ((RANK[row.type] ?? 1) < (RANK[ch.min_level] ?? 2)) continue
             const key = `${row.id}:${ch.config?.url}`
@@ -601,8 +666,7 @@ async function fanOutToChannels(input: NotifyInput, title: string, message: stri
     }
     if (posted.length && eventId) {
         const metadata = {
-            ...(input.service ? { service: input.service } : {}),
-            ...(input.detail ? { detail: input.detail } : {}),
+            ...metadataOf(input),
             ...(input.serviceId ? { serviceId: input.serviceId } : {}),
             slack: posted,
         }
