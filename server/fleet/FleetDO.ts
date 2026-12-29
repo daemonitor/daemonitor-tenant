@@ -13,6 +13,7 @@ import { cloudflarePush, type CloudflarePushRequest } from "./cloudflare"
 import { claimEnrollment, claimTenant, mintEnrollment } from "./enroll"
 import type { Identity } from "./jwt"
 import { atLeast, ownerId, roleOf, scopeOf, type Scope } from "./access"
+import { transferOwnership } from "./ownership"
 import { listClientStates, listNotifications, listSystems, type NotificationQuery } from "./reads"
 import { insert, list, makeCtx, remove, update, type ListQuery } from "./data"
 import * as ops from "./ops"
@@ -381,6 +382,11 @@ export class FleetDO extends DurableObject {
   /** The first owner, with the CLAIM_CODE set at deploy. */
   async claimTenant(who: Identity, code: string): Promise<RpcResult<unknown>> {
     return this.rpc("claim", () => claimTenant(this.db, who, code, (this.env as any).CLAIM_CODE))
+  }
+
+  /** Hand the tenant to another member. The old owner stays as a manager. */
+  async transferOwnership(who: Identity, to: { email: string; userId: string }): Promise<RpcResult<unknown>> {
+    return this.rpc("transfer", () => transferOwnership(this.db, this.ctx.storage.sql, (fn) => this.ctx.storage.transactionSync(fn), who, to))
   }
 
   async mintEnrollment(who: Identity, opts: { systemId?: string; name?: string; plugins?: string[] }, origin: string): Promise<RpcResult<unknown>> {
