@@ -84,22 +84,37 @@ export function valueOf(type: string, d: any): number | null {
   return null
 }
 
+const median = (a: number[]) => { const b = [...a].sort((x, y) => x - y); return b.length ? b[b.length >> 1]! : 0 }
+/** The usual time between reports, 0 with fewer than two. */
+const usualGap = (times: number[]) => median(times.slice(1).map((t, i) => t - times[i]!))
+
 /**
- * Bucket-average down to at most `max` points. A null is a sample without
- * that reading: it stays out of the average, and a bucket of nothing else stays null.
+ * Readings on an even clock: `n` slots across [from, to], each the average of
+ * its readings, so a chart that spaces its points evenly puts each at its real
+ * time. Up to `bridge` slots nobody reported in are drawn through (reports
+ * arrive a little early or late). A longer silence stays null, and so does a
+ * report that came without this reading.
  */
-function downsample<T extends number | null>(arr: T[], max: number, round = true): T[] {
-  if (arr.length <= max) return arr
-  const bucket = arr.length / max
-  const out: T[] = []
-  for (let i = 0; i < max; i++) {
-    const start = Math.floor(i * bucket)
-    const end = Math.max(start + 1, Math.floor((i + 1) * bucket))
-    let s = 0, n = 0
-    for (let j = start; j < end && j < arr.length; j++) { if (arr[j] != null) { s += arr[j]!; n++ } }
-    out.push(n ? (round ? Math.round(s / n) : s / n) as T : arr[start])
+export function clock(times: number[], from: number, to: number, n: number, bridge = 1) {
+  const slots = times.map((t) => Math.max(0, Math.min(n - 1, Math.floor(((t - from) / (to - from)) * n))))
+  const reported = new Set(slots)
+  return (values: ArrayLike<number | null | undefined>, digits = 0): (number | null)[] => {
+    const sum = Array<number>(n).fill(0), count = Array<number>(n).fill(0)
+    slots.forEach((slot, i) => { const v = values[i]; if (v != null) { sum[slot]! += v; count[slot]!++ } })
+    if (!count.some(Boolean)) return []
+    const say = (v: number) => (digits < 0 ? v : Math.round(v * 10 ** digits) / 10 ** digits)
+    const out = sum.map((v, i) => (count[i] ? say(v / count[i]!) : null))
+    for (let i = 1; i < n; i++) {
+      if (!count[i - 1] || reported.has(i)) continue
+      let end = i
+      while (end < n && !reported.has(end)) end++
+      // The last report holds up to now while the next isn't due yet.
+      const a = out[i - 1]!, b = end < n ? out[end] : a
+      if (b != null && end - i <= bridge) for (let k = i; k < end; k++) out[k] = say(a + ((b - a) * (k - i + 1)) / (end - i + 1))
+      i = end
+    }
+    return out
   }
-  return out
 }
 
 async function visibleStates(db: Db, scope: Scope, types: string[]): Promise<Pair[]> {
@@ -120,28 +135,29 @@ export async function historyBatch(db: Db, sql: SqlStorage, scope: Scope, range:
   const windowMin = BATCH_RANGE_MIN[range] ?? 60
   const sinceMs = Date.now() - windowMin * 60_000
   const states = await visibleStates(db, scope, [...BAR_TYPES, ...VALUE_TYPES])
-  const out: Record<string, { cpu?: number[]; mem?: number[]; disk?: number[]; net?: number[]; val?: number[] }> = {}
+  const out: Record<string, { cpu?: (number | null)[]; mem?: (number | null)[]; disk?: (number | null)[]; net?: (number | null)[]; val?: (number | null)[] }> = {}
   const done = new Map<string, Sample[]>()
   const samplesOf = (p: Pair) => {
     const k = `${p.unique_id}|${p.system_id}`
     if (!done.has(k)) done.set(k, sampled(sql, p, sinceMs, BATCH_POINTS))
     return done.get(k)!
   }
+  const slotMs = (windowMin * 60_000) / BATCH_POINTS
   for (const p of states) {
+    const samples = samplesOf(p)
+    const times = samples.map((x) => Date.parse(x.created_at))
+    // A check every five minutes leaves most of an hour's slots empty: that's
+    // its pace, not a gap. Past a day the history is hourly, finer than a slot.
+    const bridge = windowMin > 1440 ? 1 : Math.max(1, Math.ceil(usualGap(times) / slotMs))
+    const place = clock(times, sinceMs, sinceMs + windowMin * 60_000, BATCH_POINTS, bridge)
     if (BAR_TYPES.includes(p.type)) {
-      // A null cpu is an os sample with no delta (the first, or after a reboot);
-      // skipped so cpu, mem and disk stay aligned.
-      const rows = barSeries(p.type, samplesOf(p)).filter((r) => r.cpu != null)
-      if (!rows.length) continue
-      out[p.id] = {
-        cpu: downsample(rows.map((r) => r.cpu!), BATCH_POINTS),
-        mem: downsample(rows.filter((r) => r.mem != null).map((r) => r.mem!), BATCH_POINTS),
-        disk: downsample(rows.filter((r) => r.disk != null).map((r) => r.disk!), BATCH_POINTS),
-        net: downsample(rows.filter((r) => r.net != null).map((r) => r.net!), BATCH_POINTS),
-      }
+      const rows = barSeries(p.type, samples)
+      const cpu = place(rows.map((x) => x.cpu))
+      if (!cpu.length) continue
+      out[p.id] = { cpu, mem: place(rows.map((x) => x.mem)), disk: place(rows.map((x) => x.disk)), net: place(rows.map((x) => x.net)) }
     } else {
-      const vals = samplesOf(p).map((s) => valueOf(p.type, s.data)).filter((v): v is number => v != null)
-      if (vals.length) out[p.id] = { val: downsample(vals, BATCH_POINTS) }
+      const val = place(samples.map((x) => valueOf(p.type, x.data)))
+      if (val.length) out[p.id] = { val }
     }
   }
   return out
@@ -185,31 +201,36 @@ export async function overviewHistory(db: Db, sql: SqlStorage, scope: Scope, ran
 
 const DETAIL_RANGE_MIN: Record<string, number> = { "1h": 60, "6h": 360, "24h": 1440, "7d": 10080, "30d": 43200 }
 const MAX_POINTS = 200
+/** Whole reports one chart reads. */
+const MAX_ROWS = 5000
+const HOUR = 3_600_000, DAY = 24 * HOUR
 
 export interface HistoryQuery { id: string; range?: string; from?: string; to?: string; limit?: number }
 
-/** clientstate/history: one service's detail series. The derivations are the frontend route's, unchanged. */
+/**
+ * clientstate/history: one service's detail series, each evenly spaced over the
+ * window with null where nothing was reported.
+ */
 export async function serviceHistory(db: Db, scope: Scope, q: HistoryQuery) {
   if (!q.id) throw new HttpError(400, "Missing service id")
   const cs = await visibleState(db, scope, q.id)
   if (!cs) return { cpu: [], mem: [] }
   const id = q.id
+  const now = Date.now()
   const windowMin = DETAIL_RANGE_MIN[String(q.range || "24h")] ?? 1440
   const fromMs = Date.parse(String(q.from || ""))
   const toMs = Date.parse(String(q.to || ""))
   const explicit = Number.isFinite(fromMs) && Number.isFinite(toMs) && toMs > fromMs
-  const since = explicit ? new Date(fromMs).toISOString() : new Date(Date.now() - windowMin * 60_000).toISOString()
-  const until = explicit ? new Date(toMs).toISOString() : null
+  const since = explicit ? new Date(fromMs).toISOString() : new Date(now - windowMin * 60_000).toISOString()
+  const until = new Date(explicit ? toMs : now).toISOString()
   const legacyLimit = Number(q.limit) || 0
   const hist = (select: string) => db.from("client_state_history").select(select).eq("unique_id", cs.unique_id).eq("system_id", cs.system_id)
 
   // A Worker's day by the hour: the median of the reports in each hour, because
   // Cloudflare's analytics lag and one report can catch an hour half counted.
   if (cs.type === "cloudflare-worker-script") {
-    const now = Date.now(), HOUR = 3_600_000
     const { data } = await hist("rq:data->script->recentRequests, re:data->script->recentErrors, created_at")
       .gte("created_at", new Date(now - 24 * HOUR).toISOString()).order("created_at", { ascending: true })
-    const median = (a: number[]) => { const b = [...a].sort((x, y) => x - y); return b.length ? b[b.length >> 1]! : 0 }
     const requests: number[] = [], errors: number[] = []
     for (let k = 23; k >= 0; k--) {
       const end = now - k * HOUR
@@ -242,47 +263,50 @@ export async function serviceHistory(db: Db, scope: Scope, q: HistoryQuery) {
     const { data } = await hist(cols).order("created_at", { ascending: false }).limit(Math.min(legacyLimit, 2000))
     rows = (data || []).slice().reverse()
   } else {
-    const { data } = await hist(cols).gte("created_at", since).lte("created_at", until ?? new Date().toISOString())
-      .order("created_at", { ascending: true }).limit(5000)
-    rows = data || []
+    const { data: stamps } = await hist("id, created_at").gte("created_at", since).lte("created_at", until).order("created_at", { ascending: true })
+    if (stamps.length <= MAX_ROWS) {
+      const { data } = await hist(cols).gte("created_at", since).lte("created_at", until).order("created_at", { ascending: true })
+      rows = data || []
+    } else {
+      // An agent on a five second pace writes 17,000 whole reports a day: read
+      // the last one in each of five slices per point.
+      const first = Date.parse(since), slice = (Date.parse(until) - first) / (MAX_POINTS * 5)
+      const ids = [...new Map(stamps.map((r: any) => [Math.floor((Date.parse(r.created_at) - first) / slice), r.id])).values()]
+      rows = []
+      // A Durable Object's query takes 100 parameters.
+      for (let i = 0; i < ids.length; i += 90) rows.push(...((await hist(cols).in("id", ids.slice(i, i + 90)).order("created_at", { ascending: true })).data || []))
+    }
   }
   if (zone) rows = rows.map((r: any) => ({ ...r, data: { domain: { trafficQuality: { suspectNetworks: r.share == null ? undefined : { suspectShare: r.share, suspects: r.suspects } } } } }))
 
+  // Every series is indexed by report (`at`): a hole is a report without that reading.
   const cpu: number[] = [], mem: number[] = [], disk: number[] = [], net: number[] = [], netIn: number[] = [], netOut: number[] = []
   const ports: Record<string, number[]> = {}
-  const portTimes: number[] = []
   const boxes = new Map<string, { cpu: number[]; mem: number[]; net: number[] }>()
-  const metricSeries: Record<string, (number | null)[]> = {}
-  const tqSamples: { total: number; by: Map<string, number> }[] = []
+  const metricSeries: Record<string, number[]> = {}
+  const tq: { total: number; by: Map<string, number> }[] = []
   const procs = new Map<string, { cpu: number[]; mem: number[] }>()
-  let procSamples = 0
-  let samples = 0
   let prev: { idle: number; total: number } | null = null
   for (const [at, r] of rows.entries()) {
     const d = r.data || {}
     if (cs.type === "cloudflare-domain") {
       const s = d?.domain?.trafficQuality?.suspectNetworks
       if (typeof s?.suspectShare === "number") {
-        ;(metricSeries.SUSPECT ||= []).push(s.suspectShare)
+        ;(metricSeries.SUSPECT ||= [])[at] = s.suspectShare
         const list: any[] = Array.isArray(s.suspects) ? s.suspects : []
-        tqSamples.push({ total: s.suspectShare, by: new Map(list.map((x) => [String(x.asn), Number(x.share) || 0])) })
+        tq[at] = { total: s.suspectShare, by: new Map(list.map((x) => [String(x.asn), Number(x.share) || 0])) }
       }
     }
     if (!cs.type.startsWith("cloudflare")) {
       try {
         const service = clientStateToService({ id, type: cs.type, data: d } as any, { id: cs.system_id, name: "" } as any)
-        // Its charts share one clock, so a reading missing from a sample leaves a gap there.
-        const add = (label: string, v: number) => {
-          const s = (metricSeries[label] ||= [])
-          if (cs.type === "supabase") while (s.length < at) s.push(null)
-          s.push(v)
-        }
+        const add = (label: string, v: number) => { (metricSeries[label] ||= [])[at] = v }
         for (const f of service.supabase?.figures || []) add(f.label, f.value)
         for (const m of service.metrics || []) {
           const v = chartValue(String(m.value))
           // A reading that stops being a number (PING DOWN) charts as 0, so the drop shows.
           if (v != null) add(m.label, v)
-          else metricSeries[m.label]?.push(0)
+          else if (metricSeries[m.label]) metricSeries[m.label]![at] = 0
         }
       } catch {
         // An old sample the adapter can't read adds nothing.
@@ -290,101 +314,86 @@ export async function serviceHistory(db: Db, scope: Scope, q: HistoryQuery) {
     }
     if (cs.type === "os") {
       const t = osTimes(d)
-      if (prev && t.total > prev.total) cpu.push(Math.max(0, Math.min(100, Math.round((1 - (t.idle - prev.idle) / (t.total - prev.total)) * 100))))
+      if (prev && t.total > prev.total) cpu[at] = Math.max(0, Math.min(100, Math.round((1 - (t.idle - prev.idle) / (t.total - prev.total)) * 100)))
       prev = t
-      mem.push(memPct(d))
+      mem[at] = memPct(d)
       const disks = Array.isArray(d?.disks) ? d.disks : []
-      disk.push(disks.reduce((m: number, x: any) => Math.max(m, Math.min(100, Math.round(Number(x?.pct) || 0))), 0))
+      disk[at] = disks.reduce((m: number, x: any) => Math.max(m, Math.min(100, Math.round(Number(x?.pct) || 0))), 0)
       const rx = Number(d?.network?.rxRate) || 0
       const tx = Number(d?.network?.txRate) || 0
-      netIn.push(rx)
-      netOut.push(tx)
-      net.push(rx + tx)
+      netIn[at] = rx
+      netOut[at] = tx
+      net[at] = rx + tx
       for (const p of Array.isArray(d?.processes) ? d.processes : []) {
         const name = String(p?.name || "")
         if (!name) continue
+        // Not in a report's list is 0, not a gap.
         let b = procs.get(name)
-        if (!b) procs.set(name, (b = { cpu: Array(procSamples).fill(0), mem: Array(procSamples).fill(0) }))
-        b.cpu[procSamples] = Number(p.cpu) || 0
-        b.mem[procSamples] = Number(p.mem) || 0
+        if (!b) procs.set(name, (b = { cpu: Array(rows.length).fill(0), mem: Array(rows.length).fill(0) }))
+        b.cpu[at] = Number(p.cpu) || 0
+        b.mem[at] = Number(p.mem) || 0
       }
-      procSamples++
-      for (const b of procs.values()) for (const k of ["cpu", "mem"] as const) if (b[k].length < procSamples) b[k].push(0)
     } else if (cs.type === "device") {
       const sw = d?.sources?.tplinkswitch || (d?.sources?.snmp?.kind === "switch" ? d.sources.snmp : null)
       const ifs: any[] = Array.isArray(sw?.interfaces) ? sw.interfaces : []
-      if (ifs.length) portTimes.push(Date.parse(r.created_at))
       for (const i of ifs) {
         const name = String(i?.name || "")
-        if (name) (ports[name] ||= []).push((Number(i.inBps) || 0) + (Number(i.outBps) || 0))
+        if (name) (ports[name] ||= [])[at] = (Number(i.inBps) || 0) + (Number(i.outBps) || 0)
       }
     } else {
-      cpu.push(directCpu(cs.type, d))
+      cpu[at] = directCpu(cs.type, d)
       if (cs.type === "lxc-container") {
         const rx = Number(d?.container?.network?.rxRate) || 0
         const tx = Number(d?.container?.network?.txRate) || 0
-        netIn.push(rx)
-        netOut.push(tx)
-        net.push(rx + tx)
+        netIn[at] = rx
+        netOut[at] = tx
+        net[at] = rx + tx
       }
       if (cs.type === "docker" || cs.type === "lxc") {
         for (const c of Array.isArray(d?.containers) ? d.containers : []) {
           const name = String(c?.service || c?.name || "")
           if (!name) continue
           let b = boxes.get(name)
-          if (!b) boxes.set(name, (b = { cpu: Array(samples).fill(0), mem: Array(samples).fill(0), net: Array(samples).fill(0) }))
-          b.cpu[samples] = Number(c.cpu) || 0
-          b.mem[samples] = Number(c.mem) || 0
-          b.net[samples] = (Number(c.netIn ?? c.network?.rxRate) || 0) + (Number(c.netOut ?? c.network?.txRate) || 0)
+          if (!b) boxes.set(name, (b = { cpu: Array(rows.length).fill(0), mem: Array(rows.length).fill(0), net: Array(rows.length).fill(0) }))
+          b.cpu[at] = Number(c.cpu) || 0
+          b.mem[at] = Number(c.mem) || 0
+          b.net[at] = (Number(c.netIn ?? c.network?.rxRate) || 0) + (Number(c.netOut ?? c.network?.txRate) || 0)
         }
-        samples++
-        for (const b of boxes.values()) for (const k of ["cpu", "mem", "net"] as const) if (b[k].length < samples) b[k].push(0)
       }
     }
   }
-  // os mem and net lead cpu by one point (cpu needs a prior sample); align.
-  if (cs.type === "os") {
-    for (const arr of [mem, disk, net, netIn, netOut, ...[...procs.values()].flatMap((b) => [b.cpu, b.mem])]) {
-      if (arr.length > cpu.length) arr.splice(0, arr.length - cpu.length)
-    }
-  }
-
-  if (cs.type === "supabase") for (const v of Object.values(metricSeries)) while (v.length < rows.length) v.push(null)
+  const times = rows.map((r: any) => Date.parse(r.created_at))
+  // The last N reports are their own window.
+  const from = legacyLimit ? times[0] ?? 0 : explicit ? fromMs : now - windowMin * 60_000
+  const to = legacyLimit ? (times.at(-1) ?? 0) + 1 : explicit ? toMs : now
+  // A slot no shorter than the reports are apart, or a sparse service's chart
+  // would be mostly holes. Past a day the history is hourly (thinHistory).
+  const apart = Math.max(usualGap(times), to - from > DAY ? HOUR : 0)
+  const n = apart ? Math.max(2, Math.min(MAX_POINTS, Math.floor((to - from) / apart))) : MAX_POINTS
+  const place = clock(times, from, to, n)
+  const placeAll = (o: Iterable<[string, ArrayLike<number | null | undefined>]>, digits = 0) => Object.fromEntries([...o].map(([k, v]) => [k, place(v, digits)]))
 
   return {
-    cpu: downsample(cpu, MAX_POINTS),
-    mem: downsample(mem, MAX_POINTS),
-    disk: downsample(disk, MAX_POINTS),
-    net: downsample(net, MAX_POINTS),
-    netIn: downsample(netIn, MAX_POINTS),
-    netOut: downsample(netOut, MAX_POINTS),
+    cpu: place(cpu),
+    mem: place(mem),
+    disk: place(disk),
+    net: place(net),
+    netIn: place(netIn),
+    netOut: place(netOut),
     ...(Object.keys(ports).length
-      ? { ports: Object.fromEntries(Object.entries(ports).map(([k, v]) => [k, downsample(v, MAX_POINTS)])), portTimes: downsample(portTimes, MAX_POINTS) }
+      ? { ports: placeAll(Object.entries(ports)), portTimes: Array.from({ length: n }, (_, i) => Math.round(from + ((i + 0.5) * (to - from)) / n)) }
       : {}),
-    ...(tqSamples.length
+    ...(tq.length
       ? {
         suspects: {
-          total: downsample(tqSamples.map((x) => x.total), MAX_POINTS, false),
-          byAsn: Object.fromEntries([...new Set(tqSamples.flatMap((x) => [...x.by.keys()]))]
-            .map((a) => [a, downsample(tqSamples.map((x) => x.by.get(a) ?? 0), MAX_POINTS, false)])),
+          total: place(Array.from(tq, (x) => x?.total), -1),
+          byAsn: placeAll([...new Set(tq.flatMap((x) => [...x.by.keys()]))].map((a) => [a, Array.from(tq, (x) => x && (x.by.get(a) ?? 0))]), -1),
         },
       }
       : {}),
-    ...(Object.keys(metricSeries).length
-      ? { metrics: Object.fromEntries(Object.entries(metricSeries).map(([k, v]) => [k, downsample(v, MAX_POINTS, false)])) }
-      : {}),
-    ...(procs.size
-      ? { processes: Object.fromEntries([...procs].map(([k, b]) => [k, { cpu: downsample(b.cpu.map((v) => v * 10), MAX_POINTS).map((v) => v / 10), mem: downsample(b.mem, MAX_POINTS) }])) }
-      : {}),
-    ...(boxes.size
-      ? {
-        containers: Object.fromEntries([...boxes].map(([k, b]) => [k, {
-          cpu: downsample(b.cpu.map((v) => v * 10), MAX_POINTS).map((v) => v / 10),
-          mem: downsample(b.mem, MAX_POINTS),
-          net: downsample(b.net, MAX_POINTS),
-        }])),
-      }
-      : {}),
+    ...(Object.keys(metricSeries).length ? { metrics: placeAll(Object.entries(metricSeries), -1) } : {}),
+    ...(procs.size ? { processes: Object.fromEntries([...procs].map(([k, b]) => [k, { cpu: place(b.cpu, 2), mem: place(b.mem) }])) } : {}),
+    ...(boxes.size ? { containers: Object.fromEntries([...boxes].map(([k, b]) => [k, { cpu: place(b.cpu, 2), mem: place(b.mem), net: place(b.net) }])) } : {}),
   }
 }
 

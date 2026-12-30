@@ -8,7 +8,8 @@ import { history } from "../server/fleet/external"
 import { hashKey } from "../server/fleet/keys"
 import { clientStateToService } from "~/utils/fleetAdapter"
 
-const db = sqlClient(freshSql())
+const sql = freshSql()
+const db = sqlClient(sql)
 await db.from("systems").insert({ user_id: "owner", name: "app", slug: "app", key_hash: await hashKey("k1") })
 const pushed: string[] = []
 // Spaced out, so no two history rows share a millisecond and swap places.
@@ -43,6 +44,12 @@ const { data: hist } = await db.from("client_state_history").select("data").orde
 assert.ok(hist.every((h: any) => !("advisors" in h.data) && !("backup" in h.data) && !("cpuTotalSec" in h.data.metrics)))
 const { id, system_id } = await row()
 const scope: any = { all: true, systems: new Set(), alertSystems: new Set() }
+// Reports a test sends at once, spread evenly over the last hour.
+const spreadOut = () => {
+  const ids = sql.exec<{ id: string }>("select id from client_state_history order by created_at, rowid").toArray()
+  ids.forEach((r, i) => sql.exec("update client_state_history set created_at = ? where id = ?", new Date(Date.now() - ((ids.length - i - 0.5) * 3_600_000) / ids.length).toISOString(), r.id))
+}
+spreadOut()
 const series = (await serviceHistory(db, scope, { id, range: "1h" })).metrics!
 assert.deepEqual([series.CPU, series.MEM, series.DISK, series.CONNS], [[null, 25, 25, null], [61, 61, 61, 61], [40, 40, 40, 40], [19, 19, 19, 19]])
 assert.deepEqual((await history(db, scope, system_id, id, 60)).points, [25, 25])
@@ -57,6 +64,7 @@ assert.equal((await row()).data.metrics.netIn, 100, "a repeated reading keeps it
 assert.equal((await row()).data.database.tables[0].name, "orders")
 await push(reading(1480, 9))
 assert.equal((await row()).data.metrics.netIn, undefined, "a counter that went back has no rate")
+spreadOut()
 const rates = (await serviceHistory(db, scope, { id, range: "1h" })).metrics!
 assert.deepEqual([rates["NET IN"], rates.SWAP, rates["MEM CACHE"]], [[...Array(5).fill(null), 100, 100, null], [null, null, null, null, 0, 0, 0, 0], [null, null, null, null, 2048, 2048, 2048, 2048]])
 const { data: hist2 } = await db.from("client_state_history").select("data").order("created_at")
