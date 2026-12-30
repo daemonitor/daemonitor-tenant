@@ -104,3 +104,17 @@ export function supabaseFindings(body: any): { key: string; reason: string }[] {
     if (backupStale(body)) out.push({ key: "backup", reason: `${label}: last backup was ${Math.round((body.backup.at - body.backup.last) / 3_600_000)} hours ago` })
     return out
 }
+
+/**
+ * What a statement is, in a few words. Supabase's own services write most of
+ * them, and theirs open with a hundred characters that name nothing.
+ */
+export function queryLabel(query: string): string {
+    const q = String(query || "").replace(/\s+/g, " ").trim()
+    if (/\bwal->>/.test(q) || /realtime\.list_changes|pg_logical_slot/i.test(q)) return "Realtime: reading changes from the WAL"
+    if (/^with pgrst_source\b/i.test(q)) {
+        const [, verb, schema, table] = /\b(select|insert into|update|delete from)\b[^"]*"([^"]+)"\."([^"]+)"/i.exec(q.slice(20)) || []
+        return table ? `Data API: ${verb.toLowerCase()} ${schema}.${table}` : "Data API request"
+    }
+    return q
+}

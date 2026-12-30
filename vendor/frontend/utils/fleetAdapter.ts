@@ -6,7 +6,7 @@ import type { Level, Service, Unit, Metric, EventLine, ServiceLink, DiskInfo, Pr
 // Explicit import (not just Nuxt app auto-import): this module is also imported
 // from the tenant (tenant/server/fleet/external.ts), and the server does not
 // auto-import app-level utils/, so these would be undefined server-side otherwise.
-import { adviceCount, adviceItems, backupStale, serviceHealthy } from '~/server/utils/supabase'
+import { adviceCount, adviceItems, backupStale, queryLabel, serviceHealthy } from '~/server/utils/supabase'
 import { cpuLevel, memLevel, diskLevel, fmtAge, fmtCores, containerCpuLevel, parseQuantity, webThrottled } from '~/utils/fleet'
 
 // ---- generic helpers ----------------------------------------------------
@@ -267,12 +267,32 @@ export function scopeToDomain(s: Service, domain?: string | null): Service {
 
 /** The parts of a Supabase report that aren't metrics or units, for SystemsDetailSupabase. */
 function supabaseDetail(d: any): SupabaseDetail {
-  const gaps = ([['metrics', d.metricsGap], ['advisors', d.advisors?.gap], ['backups', d.backup?.gap]] as const)
+  const gaps = ([['metrics', d.metricsGap], ['advisors', d.advisors?.gap], ['backups', d.backup?.gap], ['traffic', d.traffic?.gap], ['database', d.database?.gap]] as const)
     .filter(([, why]) => why).map(([what, why]) => ({ what, why: why as 'permission' | 'unavailable' }))
   const advice = Array.isArray(d.advisors?.findings)
     ? { at: Number(d.advisors.at) || 0, rows: d.advisors.findings.map((f: any) => ({ title: String(f.title), level: (f.level === 'ERROR' ? 'crit' : 'warn') as Level, count: adviceCount(f), items: adviceItems(f) })) }
     : undefined
-  return { ref: String(d.ref || ''), gaps, advice }
+  const m = d.metrics || {}
+  const figures = ([
+    ['NET IN', m.netIn, 'rate'], ['NET OUT', m.netOut, 'rate'],
+    ['DISK READ', m.diskRead, 'rate'], ['DISK WRITE', m.diskWrite, 'rate'], ['IOPS', m.iops, 'count'],
+    ['MEM CACHE', m.cacheBytes, 'bytes'], ['SWAP', m.swapBytes, 'bytes'], ['COMMITTED', m.committedBytes, 'bytes'],
+  ] as const).filter(([, v]) => typeof v === 'number').map(([label, value, unit]) => ({ label, value: value as number, unit }))
+
+  const db = d.database?.at && !d.database.gap ? d.database : null
+  const used = Number(m.diskUsedBytes), size = Number(m.diskTotalBytes)
+  const tables: { name: string; bytes: number }[] = db?.tables || []
+  const listed = tables.reduce((n, t) => n + t.bytes, 0)
+  const level: Level = m.diskPct >= (Number(d.diskCritPct) || Infinity) ? 'crit' : m.diskPct >= (Number(d.diskWarnPct) || Infinity) ? 'warn' : 'ok'
+  const dbBytes = Number(m.dbSizeBytes ?? db?.totalBytes) || 0
+  const parts = tables.length
+    ? [...tables, { name: 'Other tables', bytes: dbBytes - listed }, { name: 'WAL and system', bytes: used - Math.max(dbBytes, listed) }]
+    : dbBytes ? [{ name: 'Database', bytes: dbBytes }, { name: 'WAL and system', bytes: used - dbBytes }] : [{ name: 'Used', bytes: used }]
+  const disk = used > 0 && size > 0 ? { used, total: size, level, at: db?.at, parts: parts.filter((p) => p.bytes > 0) } : undefined
+
+  const queries = Array.isArray(db?.queries) ? { at: db.at, rows: db.queries.map((q: any) => ({ ...q, label: queryLabel(q.query) })) } : undefined
+  const traffic = Array.isArray(d.traffic?.services) ? d.traffic : undefined
+  return { ref: String(d.ref || ''), gaps, advice, figures, disk, queries, traffic }
 }
 
 function metric(label: string, value: string, level: Level = 'standby'): Metric {
@@ -1370,6 +1390,7 @@ function mapByType(cs: CS): Mapped {
           ...(typeof m.diskPct === 'number' ? [metric('DISK', `${Math.round(m.diskPct)}%`, over(m.diskPct, d.diskWarnPct, d.diskCritPct))] : []),
           ...(typeof m.connections === 'number' ? [{ ...metric('CONNS', m.maxConnections ? `${m.connections}/${m.maxConnections}` : String(m.connections), connPct == null ? 'ok' : over(connPct, d.connWarnPct, null)), ...(connPct == null ? {} : { pct: connPct }) }] : []),
           ...(typeof m.dbSizeBytes === 'number' ? [metric('DB SIZE', fmtBytes(m.dbSizeBytes), 'ok')] : []),
+          ...(typeof d.database?.cacheHitPct === 'number' ? [metric('CACHE HITS', `${d.database.cacheHitPct}%`, 'ok')] : []),
           ...(d.backup?.pitr ? [metric('BACKUPS', 'CONTINUOUS', 'ok')] : d.backup?.last ? [metric('LAST BACKUP', `${fmtAge(Math.max(0, (Date.now() - d.backup.last) / 1000))} ago`, backupStale(d) ? 'warn' : 'ok')] : []),
           ...(d.pgVersion ? [metric('POSTGRES', String(d.pgVersion).split('.').slice(0, 2).join('.'), 'ok')] : []),
         ],
@@ -1382,7 +1403,7 @@ function mapByType(cs: CS): Mapped {
           kind: 'service',
           ...(s.error ? { hover: String(s.error) } : {}),
         })),
-        ...(d.metricsGap ? {} : { trends: ['CPU', 'MEM', 'DISK', 'CONNS'] }),
+        ...(d.metricsGap ? {} : { trends: ['CPU', 'MEM', 'DISK', 'CONNS', 'NET IN', 'NET OUT', 'DISK READ', 'DISK WRITE', 'IOPS', 'MEM CACHE', 'SWAP', 'COMMITTED'] }),
         supabase: supabaseDetail(d),
       }
     }

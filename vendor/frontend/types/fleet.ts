@@ -9,11 +9,28 @@ import type { Level } from '../../common/types/fleet'
 // contract since it's pure rendering): a stat card may carry compact stacked-bar
 // segments — e.g. HTTP 2xx/3xx/4xx/5xx — rendered as a mini bar instead of a plain
 // number. Augmenting the source interface merges the field into Service.metrics too.
-/** A Supabase project's advisor findings, and what its token couldn't read. */
+/** One path in a Supabase project's last hour. `a` is its method, or the status it failed with. */
+export interface SupabasePath { a: string; path: string; n: number; ms: number | null }
+
+/** The parts of a Supabase report that aren't tiles or units. */
 export interface SupabaseDetail {
   ref: string
-  gaps: { what: 'metrics' | 'advisors' | 'backups'; why: 'permission' | 'unavailable' }[]
+  gaps: { what: 'metrics' | 'advisors' | 'backups' | 'traffic' | 'database'; why: 'permission' | 'unavailable' }[]
   advice?: { at: number; rows: { title: string; level: Level; count: string; items: string }[] }
+  /** Charted, but not worth a tile. */
+  figures: { label: string; value: number; unit: 'rate' | 'bytes' | 'count' }[]
+  /** Tables are missing without database access, and the bar still shows how full it is. */
+  disk?: { used: number; total: number; level: Level; at?: number; parts: { name: string; bytes: number }[] }
+  queries?: { at: number; rows: { label: string; query: string; role: string; calls: number; mean: number; max: number; share: number }[] }
+  traffic?: {
+    at: number
+    services: { name: string; n: number; bad: number; ms: number | null; slots: number[] }[]
+    busy: SupabasePath[]
+    slow: SupabasePath[]
+    errors: SupabasePath[]
+    countries: { code: string; n: number }[]
+    auth: { events: number; signups: number; resets: number; signinMs: number | null }
+  }
 }
 
 declare module '../../common/types/fleet' {

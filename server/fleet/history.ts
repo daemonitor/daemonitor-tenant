@@ -267,7 +267,9 @@ export async function serviceHistory(db: Db, scope: Scope, q: HistoryQuery) {
     }
     if (!cs.type.startsWith("cloudflare")) {
       try {
-        for (const m of clientStateToService({ id, type: cs.type, data: d } as any, { id: cs.system_id, name: "" } as any).metrics || []) {
+        const service = clientStateToService({ id, type: cs.type, data: d } as any, { id: cs.system_id, name: "" } as any)
+        for (const f of service.supabase?.figures || []) (metricSeries[f.label] ||= []).push(f.value)
+        for (const m of service.metrics || []) {
           const v = chartValue(String(m.value))
           // A reading that stops being a number (PING DOWN) charts as 0, so the drop shows.
           if (v != null) (metricSeries[m.label] ||= []).push(v)
