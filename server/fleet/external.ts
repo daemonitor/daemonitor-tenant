@@ -201,7 +201,10 @@ export async function history(db: Db, scope: Scope, systemId: string, stateId: s
       mem.push(memPct(d))
     } else if (cs.type === "web") web.push(Number(d?.duration) || 0)
     else if (cs.type === "cloudflare-project") reqs.push(Number(d?.project?.analytics?.requests) || 0)
-    else cpu.push(directCpu(cs.type, d))
+    else if (cs.type === "supabase") {
+      if (typeof d.metrics?.cpuPct === "number") cpu.push(d.metrics.cpuPct)
+      if (typeof d.metrics?.memPct === "number") mem.push(Math.round(d.metrics.memPct))
+    } else cpu.push(directCpu(cs.type, d))
   }
   if (cs.type === "os" && mem.length > cpu.length) mem.splice(0, mem.length - cpu.length)
   if (cs.type === "web") return { points: web, label: "Response", unit: "ms", cpu, mem }

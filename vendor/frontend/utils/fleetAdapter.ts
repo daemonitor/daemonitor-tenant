@@ -2,10 +2,11 @@
 // stack = a registered system; service = one client_state (a CF project/domain/worker,
 // an OS/PM2 host metric, a website check, etc.). Pure functions — no store access.
 
-import type { Level, Service, Unit, Metric, EventLine, ServiceLink, DiskInfo, ProcessInfo, CloudflareDetail, AdsenseDetail, Ga4Detail, CostDetail } from '~/types/fleet'
+import type { Level, Service, Unit, Metric, EventLine, ServiceLink, DiskInfo, ProcessInfo, CloudflareDetail, AdsenseDetail, Ga4Detail, CostDetail, SupabaseDetail } from '~/types/fleet'
 // Explicit import (not just Nuxt app auto-import): this module is also imported
 // from the tenant (tenant/server/fleet/external.ts), and the server does not
 // auto-import app-level utils/, so these would be undefined server-side otherwise.
+import { adviceCount, adviceItems, backupStale, serviceHealthy } from '~/server/utils/supabase'
 import { cpuLevel, memLevel, diskLevel, fmtAge, fmtCores, containerCpuLevel, parseQuantity, webThrottled } from '~/utils/fleet'
 
 // ---- generic helpers ----------------------------------------------------
@@ -124,6 +125,8 @@ interface Mapped {
   adsense?: AdsenseDetail
   ga4?: Ga4Detail
   cost?: CostDetail
+  supabase?: SupabaseDetail
+  trends?: string[]
   /** Set when the record is dormant rather than reporting — shown in place of the status word. */
   idleWord?: string
   memBytes?: number
@@ -260,6 +263,16 @@ export function scopeToDomain(s: Service, domain?: string | null): Service {
     sparkline: site?.daily ?? [],
     adsense: undefined,
   }
+}
+
+/** The parts of a Supabase report that aren't metrics or units, for SystemsDetailSupabase. */
+function supabaseDetail(d: any): SupabaseDetail {
+  const gaps = ([['metrics', d.metricsGap], ['advisors', d.advisors?.gap], ['backups', d.backup?.gap]] as const)
+    .filter(([, why]) => why).map(([what, why]) => ({ what, why: why as 'permission' | 'unavailable' }))
+  const advice = Array.isArray(d.advisors?.findings)
+    ? { at: Number(d.advisors.at) || 0, rows: d.advisors.findings.map((f: any) => ({ title: String(f.title), level: (f.level === 'ERROR' ? 'crit' : 'warn') as Level, count: adviceCount(f), items: adviceItems(f) })) }
+    : undefined
+  return { ref: String(d.ref || ''), gaps, advice }
 }
 
 function metric(label: string, value: string, level: Level = 'standby'): Metric {
@@ -1327,7 +1340,7 @@ function mapByType(cs: CS): Mapped {
 
     case 'supabase': {
       // One card per cloud project. Either source may be missing (health needs
-      // an access token, the figures need the service key), so every metric is
+      // an access token, the figures its Logs permission or a secret key), so every metric is
       // shown only when it was measured.
       if (d.error || d.reachable === false) {
         return {
@@ -1336,6 +1349,7 @@ function mapByType(cs: CS): Mapped {
           kindLabel: 'Supabase',
           badge: 'supabase',
           metrics: [metric('API', 'UNREACHABLE', 'crit')],
+          supabase: supabaseDetail(d),
         }
       }
       const m = d.metrics || {}
@@ -1351,20 +1365,25 @@ function mapByType(cs: CS): Mapped {
         badge: 'supabase',
         metrics: [
           ...(project ? [metric('PROJECT', project === 'ACTIVE_HEALTHY' ? 'ACTIVE' : project === 'INACTIVE' ? 'PAUSED' : project.replace(/_/g, ' '), project === 'ACTIVE_HEALTHY' ? 'ok' : project === 'INACTIVE' ? 'crit' : 'warn')] : []),
-          ...(typeof m.diskPct === 'number' ? [metric('DISK', `${m.diskPct}%`, over(m.diskPct, d.diskWarnPct, d.diskCritPct))] : []),
-          ...(typeof m.connections === 'number' ? [metric('CONNS', m.maxConnections ? `${m.connections}/${m.maxConnections}` : String(m.connections), connPct == null ? 'ok' : over(connPct, d.connWarnPct, null))] : []),
+          ...(typeof m.cpuPct === 'number' ? [metric('CPU', `${m.cpuPct}%`, 'ok')] : []),
+          ...(typeof m.memPct === 'number' ? [metric('MEM', `${Math.round(m.memPct)}%`, 'ok')] : []),
+          ...(typeof m.diskPct === 'number' ? [metric('DISK', `${Math.round(m.diskPct)}%`, over(m.diskPct, d.diskWarnPct, d.diskCritPct))] : []),
+          ...(typeof m.connections === 'number' ? [{ ...metric('CONNS', m.maxConnections ? `${m.connections}/${m.maxConnections}` : String(m.connections), connPct == null ? 'ok' : over(connPct, d.connWarnPct, null)), ...(connPct == null ? {} : { pct: connPct }) }] : []),
           ...(typeof m.dbSizeBytes === 'number' ? [metric('DB SIZE', fmtBytes(m.dbSizeBytes), 'ok')] : []),
-          ...(typeof m.memPct === 'number' ? [metric('MEM', `${m.memPct}%`, 'ok')] : []),
+          ...(d.backup?.pitr ? [metric('BACKUPS', 'CONTINUOUS', 'ok')] : d.backup?.last ? [metric('LAST BACKUP', `${fmtAge(Math.max(0, (Date.now() - d.backup.last) / 1000))} ago`, backupStale(d) ? 'warn' : 'ok')] : []),
           ...(d.pgVersion ? [metric('POSTGRES', String(d.pgVersion).split('.').slice(0, 2).join('.'), 'ok')] : []),
         ],
         unitLabel: services.length ? 'SERVICES' : '',
         units: services.map((s) => ({
           name: String(s.name),
           state: String(s.status || ''),
-          value: s.healthy ? 'healthy' : String(s.status || 'unhealthy').toLowerCase().replace(/_/g, ' '),
-          level: (s.healthy ? 'ok' : s.status === 'COMING_UP' ? 'warn' : 'crit') as Level,
+          value: serviceHealthy(s) ? 'healthy' : String(s.status || 'unhealthy').toLowerCase().replace(/_/g, ' '),
+          level: (serviceHealthy(s) ? 'ok' : s.status === 'COMING_UP' ? 'warn' : 'crit') as Level,
           kind: 'service',
+          ...(s.error ? { hover: String(s.error) } : {}),
         })),
+        ...(d.metricsGap ? {} : { trends: ['CPU', 'MEM', 'DISK', 'CONNS'] }),
+        supabase: supabaseDetail(d),
       }
     }
     case 'digitalocean':
@@ -1815,6 +1834,8 @@ export function clientStateToService(cs: CS, sys: Sys, cluster?: ClusterMemberHi
     cf: m.cf,
     adsense: m.adsense,
     cost: m.cost,
+    supabase: m.supabase,
+    trends: m.trends,
     ga4: m.ga4,
     indexing: m.indexing,
     unitOkWord: m.unitOkWord,

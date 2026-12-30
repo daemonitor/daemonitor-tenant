@@ -3,7 +3,8 @@
  * server/api/clientstate/update.put.ts with its logic unchanged: only the
  * database client, the request plumbing and the module check differ.
  */
-import { supabaseStatus } from "~/server/utils/supabase"
+import { supabaseFindings, supabaseStatus } from "~/server/utils/supabase"
+import { carrySupabase } from "./supabase"
 import { webThrottled } from "~/utils/fleet"
 import { deviceFaultHeld } from "~/utils/deviceAlert"
 import { findSystemByKey } from "./keys"
@@ -127,6 +128,12 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
         // cases below warn instead of failing. Without this one 503 from the
         // Analytics API turned every website group that holds the account red.
         let stored = body
+        // What the history row stores, when that isn't the report itself.
+        let historyData = body
+        // A type with findings beside its verdict: the verdict alone, now and in
+        // the last report, so a standing finding neither hides nor hastens the
+        // verdict's own alert.
+        let verdict: { status: string; reason: string | null; prev: string | null } | null = null
         const transient = !!(body?.error && body.transient && GOOGLE_POLLED.has(dataType))
         if (transient) {
             const { data: last } = await client.from("client_states").select("data")
@@ -888,12 +895,20 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
             case "supabase": {
                 // Supabase cloud project. Paused, database down or a full disk
                 // is an outage; another service unhealthy, a disk filling up or
-                // a half-answered report is a warning.
-                const supabaseVerdict = supabaseStatus(body)
-                if (supabaseVerdict.status !== "online") {
-                    systemStatus = supabaseVerdict.status
-                    statusReason = (supabaseVerdict.reason || "Supabase issue").slice(0, 300)
+                // a half-answered report is a warning. So are security advisor
+                // errors and an old backup, which alert on their own.
+                const { data: last } = await client.from("client_states").select("data")
+                    .eq("unique_id", uniqueId).eq("system_id", system.id).limit(1)
+                const prev = last?.[0]?.data
+                ;({ stored, history: historyData } = carrySupabase(body, prev))
+                const now = supabaseStatus(stored)
+                verdict = { status: now.status, reason: now.reason?.slice(0, 300) ?? null, prev: prev ? supabaseStatus(prev).status : null }
+                const beside = supabaseFindings(stored)
+                for (const f of beside) {
+                    addFinding({ key: `${uniqueId}:${f.key}`, type: "warning", title: `${system.name}: ${f.reason}`, message: `SUPABASE: ${f.reason}` })
                 }
+                systemStatus = verdict.status === "online" && beside.length ? "warning" : verdict.status
+                statusReason = verdict.reason ?? beside[0]?.reason ?? null
                 await heartbeat()
                 break
             }
@@ -1159,7 +1174,7 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                         unique_id: uniqueId,
                         system_id: system.id,
                         type: dataType,
-                        data: body,
+                        data: historyData,
                         status: systemStatus,
                         created_at: new Date().toISOString()
                     }),
@@ -1176,7 +1191,7 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
         // A finding the service has stopped reporting is over: close it, so the
         // event reads as history and the same finding alerts again if it returns.
         // A failed indexing poll carries no URLs, which must not read as "all indexed".
-        if (["web", "wordpress", "logwatch", "appactivity", "indexing"].includes(dataType) && !(dataType === "indexing" && body.error)) {
+        if (["web", "wordpress", "logwatch", "appactivity", "indexing", "supabase"].includes(dataType) && !(dataType === "indexing" && body.error)) {
             await resolveClearedFindings(ctx, client, system, dataType, uniqueId, findings.map((f) => f.key))
         }
         if (findings.length) {
@@ -1204,6 +1219,10 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
                     site: f.site,
                 })
             }
+        }
+        const judged = verdict ?? { status: systemStatus, reason: statusReason, prev: prevStatus }
+        if (findings.length && !verdict) {
+            // The findings above were the whole story.
         // A clustered service is judged across its members, never on one host.
         // Both halves of the per-host path are wrong for it: the alert, because a
         // follower with the container stopped is doing exactly what it was told
@@ -1215,7 +1234,7 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
             console.log(`update: ${uniqueId} is cluster-managed by ${clusterRules[0].ctx.cluster.name}, deferring to the cluster verdict`)
 
         // Otherwise the legacy single-notification path (all non-security types).
-        } else if (systemStatus !== "online") {
+        } else if (judged.status !== "online") {
             // Debounced: alert only once the problem has survived a second
             // consecutive report.
             //
@@ -1229,21 +1248,21 @@ export async function ingest(client: Db, ctx: FleetCtx, req: IngestRequest) {
             // The dashboard still turns amber immediately; this delays the
             // NOTIFICATION only. A real outage alerts one report later, which for
             // a minute-interval agent costs a minute.
-            const wasBad = prevStatus != null && prevStatus !== "online"
+            const wasBad = judged.prev != null && judged.prev !== "online"
             if (!wasBad) {
-                console.log(`update: ${uniqueId} became ${systemStatus}, holding the alert for one report`)
+                console.log(`update: ${uniqueId} became ${judged.status}, holding the alert for one report`)
             } else await notify(ctx, {
                 client,
                 system,
-                title: `${system.name}: ${statusReason || 'Issue detected'}`,
-                message: `${dataType.toUpperCase()}: ${statusReason || 'An issue was detected'}`,
-                type: systemStatus === "warning" ? "warning" : "error",
+                title: `${system.name}: ${judged.reason || 'Issue detected'}`,
+                message: `${dataType.toUpperCase()}: ${judged.reason || 'An issue was detected'}`,
+                type: judged.status === "warning" ? "warning" : "error",
                 source: dataType,
                 sourceDetail: uniqueId,
                 // Link the Slack button to this service row, not just the host.
                 serviceId: clientState?.[0]?.id,
             })
-        } else if (prevStatus !== "online") {
+        } else if (judged.prev !== "online") {
             // Recovered: close whatever this service had open. Without this an
             // alert outlives the problem, and an inbox full of things that are
             // no longer true is one nobody reads.

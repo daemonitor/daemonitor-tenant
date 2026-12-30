@@ -9,9 +9,18 @@ import type { Level } from '../../common/types/fleet'
 // contract since it's pure rendering): a stat card may carry compact stacked-bar
 // segments — e.g. HTTP 2xx/3xx/4xx/5xx — rendered as a mini bar instead of a plain
 // number. Augmenting the source interface merges the field into Service.metrics too.
+/** A Supabase project's advisor findings, and what its token couldn't read. */
+export interface SupabaseDetail {
+  ref: string
+  gaps: { what: 'metrics' | 'advisors' | 'backups'; why: 'permission' | 'unavailable' }[]
+  advice?: { at: number; rows: { title: string; level: Level; count: string; items: string }[] }
+}
+
 declare module '../../common/types/fleet' {
   interface Metric {
     segments?: { key: string; count: number; pct: number; color: string }[]
+    /** Percent for the meter, when the value isn't written as one ("19/60"). */
+    pct?: number
   }
   // The originating system id, so the notifications list can deep-link to the
   // system's detail page. Frontend-only routing hint, not part of the contract.
@@ -25,6 +34,9 @@ declare module '../../common/types/fleet' {
   // netSpark is its rolling history, rendered as a normalised line in the combo
   // sparkline (bytes/sec, not a %).
   interface Service {
+    supabase?: SupabaseDetail
+    /** Labels of the metrics the detail page charts, for a service without hasBars. */
+    trends?: string[]
     /** Preformatted CPU for display, when a raw `%` would be the wrong unit
      *  (container groups aggregate to cores). Falls back to `cpu` + '%'. */
     cpuDisplay?: string
