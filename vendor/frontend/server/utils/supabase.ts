@@ -114,7 +114,7 @@ export function queryLabel(query: string): string {
     if (/\bwal->>/.test(q) || /realtime\.list_changes|pg_logical_slot/i.test(q)) return "Realtime: reading changes from the WAL"
     if (/^with pgrst_source\b/i.test(q)) {
         const [, verb, schema, table] = /\b(select|insert into|update|delete from)\b[^"]*"([^"]+)"\."([^"]+)"/i.exec(q.slice(20)) || []
-        return table ? `Data API: ${verb.toLowerCase()} ${schema}.${table}` : "Data API request"
+        return verb ? `Data API: ${verb.toLowerCase()} ${schema}.${table}` : "Data API request"
     }
     return q
 }
