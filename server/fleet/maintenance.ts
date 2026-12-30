@@ -5,8 +5,9 @@
  *
  * - reapStaleServices: hourly. A service the agent stopped reporting while the
  *   agent itself is alive goes, with its group memberships.
- * - thinHistory: daily. Beyond 24h keep the 24 newest reports per service per
- *   day (what the archive keeps); within 24h keep the 2000 newest.
+ * - thinHistory: daily. Beyond 24h keep 24 reports per service per day, spread
+ *   over its hours (what the archive keeps); within 24h keep 2000, spread over
+ *   its minutes.
  * - purgeClusterHistory: daily. Verdict history older than 14 days.
  * - checkOffline: every 5 minutes. A host whose agent went quiet raises a crit.
  * - exportMonths + ageOut: monthly. Each finished month to R2, then history
@@ -42,6 +43,23 @@ export async function reapStaleServices(db: Db, sql: SqlStorage, now = Date.now(
   return doomed.length
 }
 
+/**
+ * Every report `from` selects, ranked for keeping (`rn`, 1 first): the newest
+ * of each hour (or minute), then each one's second newest, and so on. Keeping
+ * the first N covers the whole day, where the N newest cover only its end.
+ * Deleting the last ranks never changes the ranks before them, so a delete can
+ * run in batches.
+ */
+function spread(over: "hour" | "minute", per: "day" | "all", from: string) {
+  const service = `unique_id, system_id${per === "day" ? ", substr(created_at, 1, 10)" : ""}`
+  return `select id, row_number() over (partition by ${service} order by nth, created_at desc) as rn from (
+    select h.id, h.unique_id, h.system_id, h.created_at,
+      row_number() over (partition by h.unique_id, h.system_id, substr(h.created_at, 1, ${over === "hour" ? 13 : 16}) order by h.created_at desc) as nth
+    from client_state_history h ${from})`
+}
+const KEEP_A_DAY = 24
+const KEEP_RECENT = 2000
+
 /** purge_history_thin_batched(), in batches of 2000 with a yield between them. */
 export async function thinHistory(sql: SqlStorage, now = Date.now()) {
   const cutoff = iso(now - DAY)
@@ -51,18 +69,10 @@ export async function thinHistory(sql: SqlStorage, now = Date.now()) {
     removed += n
     return n
   }
-  // Beyond 24h: the 24 newest per service per (UTC) day.
   while (batch(`delete from client_state_history where id in (
-      select id from (
-        select id, row_number() over (partition by unique_id, system_id, substr(created_at, 1, 10) order by created_at desc) as rn
-        from client_state_history where created_at < ?
-      ) where rn > 24 limit ?)`) > 0) await yieldToRequests()
-  // Within 24h: the 2000 newest per service.
+      select id from (${spread("hour", "day", "where h.created_at < ?")}) where rn > ${KEEP_A_DAY} limit ?)`) > 0) await yieldToRequests()
   while (batch(`delete from client_state_history where id in (
-      select id from (
-        select id, row_number() over (partition by unique_id, system_id order by created_at desc) as rn
-        from client_state_history where created_at >= ?
-      ) where rn > 2000 limit ?)`) > 0) await yieldToRequests()
+      select id from (${spread("minute", "all", "where h.created_at >= ?")}) where rn > ${KEEP_RECENT} limit ?)`) > 0) await yieldToRequests()
   return removed
 }
 
@@ -166,14 +176,11 @@ export async function exportMonth(sql: SqlStorage, bucket: R2Bucket, account: st
   const systemIds = sql.exec<{ id: string }>(`select s.id from systems s where ${ACCOUNT_OF} = ?`, account).toArray().map((r) => r.id)
   const systems = sql.exec(`select id, name, slug, type from systems s where ${ACCOUNT_OF} = ?`, account).toArray()
 
-  // Which rows the archive keeps: the 24 newest per service per day, decided on
-  // light columns only so the month's report bodies are never all in memory.
+  // Which rows the archive keeps: thinHistory's 24 a day, decided on light
+  // columns only so the month's report bodies are never all in memory.
   const keep = new Set(sql.exec<{ id: string }>(
-    `select id from (
-       select h.id, row_number() over (partition by h.unique_id, h.system_id, substr(h.created_at, 1, 10) order by h.created_at desc) as rn
-       from client_state_history h join systems s on s.id = h.system_id
-       where h.created_at >= ? and h.created_at < ? and ${ACCOUNT_OF} = ?
-     ) where rn <= 24`, from, to, account,
+    `select id from (${spread("hour", "day", `join systems s on s.id = h.system_id where h.created_at >= ? and h.created_at < ? and ${ACCOUNT_OF} = ?`)}) where rn <= ${KEEP_A_DAY}`,
+    from, to, account,
   ).toArray().map((r) => r.id))
 
   const upload = await bucket.createMultipartUpload(key, { httpMetadata: { contentType: "application/json", contentEncoding: "gzip" } })

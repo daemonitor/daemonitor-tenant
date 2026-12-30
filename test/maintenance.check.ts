@@ -32,18 +32,23 @@ const left = (await db.from("client_states").select("id")).data.map((r: any) => 
 assert.deepEqual(left, [fresh, deadHosts, switchedOff].sort(), "only the service a live agent stopped reporting")
 assert.deepEqual((await db.from("group_members").select("service_id")).data, [{ service_id: fresh }], "its membership went with it")
 
-// --- thinning: 40 reports an hour apart on 3 Oct, 2010 in the last hours
+// --- thinning: a report every 10 minutes on 3 Oct, an already thinned 4 Oct, and one every 20 seconds since yesterday
 const put = (at: number, data: any = { n: at }) => sql.exec(
   "insert into client_state_history (id, unique_id, system_id, type, data, created_at) values (?,?,?,?,?,?)",
   crypto.randomUUID(), "fresh", alive, "docker", JSON.stringify(data), iso(at))
 const oct3 = Date.UTC(2026, 9, 3)
-for (let i = 0; i < 40; i++) put(oct3 + i * 30 * MIN)
-for (let i = 0; i < 2010; i++) put(now - i * 20_000)
+for (let i = 0; i < 144; i++) put(oct3 + i * 10 * MIN)
+for (let i = 0; i < 24; i++) put(oct3 + 2 * DAY - (i + 1) * 2 * MIN)
+for (let i = 0; i < 4320; i++) put(now - i * 20_000)
 await thinHistory(sql, now)
 const count = (where: string, ...args: any[]) => sql.exec<{ n: number }>(`select count(*) as n from client_state_history where ${where}`, ...args).one().n
-assert.equal(count("substr(created_at, 1, 10) = '2026-10-03'"), 24, "24 a day beyond 24h")
-assert.equal(sql.exec<{ t: string }>("select min(created_at) as t from client_state_history where substr(created_at, 1, 10) = '2026-10-03'").one().t, "2026-10-03T08:00:00.000Z", "the newest 24 of the day kept")
+assert.deepEqual(
+  sql.exec<{ t: string }>("select substr(created_at, 12, 5) as t from client_state_history where substr(created_at, 1, 10) = '2026-10-03' order by created_at").toArray().map((r) => r.t),
+  Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, "0")}:50`), "one an hour beyond 24h, the newest of each",
+)
+assert.equal(count("substr(created_at, 1, 10) = '2026-10-04'"), 24, "a day thinned to its last 24 loses nothing more")
 assert.equal(count("created_at >= ?", iso(now - DAY)), 2000, "2000 within 24h")
+assert.ok(sql.exec<{ n: number }>("select count(distinct substr(created_at, 1, 16)) as n from client_state_history where created_at >= ?", iso(now - DAY)).one().n >= 1440, "and none of its minutes emptied")
 
 // --- cluster purge and age-out
 sql.exec("insert into cluster_service_history (id, cluster_service_id, level, running_count, member_count, created_at) values ('old','c','ok',1,1,?), ('new','c','ok',1,1,?)", iso(now - 15 * DAY), iso(now - DAY))
