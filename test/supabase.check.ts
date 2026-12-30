@@ -29,6 +29,8 @@ await push(report(1000, 900, { advisors: advisors(), backup: { at, last: at - 9 
 assert.equal((await row()).data.metrics.cpuPct, undefined)
 await push(report(1100, 975))
 assert.equal((await row()).data.metrics.cpuPct, 25)
+await push(report(1100, 975))
+assert.equal((await row()).data.metrics.cpuPct, 25, "the same reading served twice keeps its figure")
 assert.equal((await row()).data.backup.last, at - 9 * HOUR, "the hourly answer is kept in between")
 assert.equal((await row()).status, "online")
 await push(report(50, 40))
@@ -40,8 +42,8 @@ assert.ok(hist.every((h: any) => !("advisors" in h.data) && !("backup" in h.data
 const { id, system_id } = await row()
 const scope: any = { all: true, systems: new Set(), alertSystems: new Set() }
 const series = (await serviceHistory(db, scope, { id, range: "1h" })).metrics!
-assert.deepEqual([series.CPU, series.MEM, series.DISK, series.CONNS], [[25], [61, 61, 61], [40, 40, 40], [19, 19, 19]])
-assert.deepEqual((await history(db, scope, system_id, id, 60)).points, [25])
+assert.deepEqual([series.CPU, series.MEM, series.DISK, series.CONNS], [[25, 25], [61, 61, 61, 61], [40, 40, 40, 40], [19, 19, 19, 19]])
+assert.deepEqual((await history(db, scope, system_id, id, 60)).points, [25, 25])
 
 // An advisor error alerts once, and a warning-level one never does.
 await push(report(150, 130, { advisors: advisors(rls, { name: "mutable", title: "x", level: "WARN", count: 1 }) }))
