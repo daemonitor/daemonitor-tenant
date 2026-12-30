@@ -6,6 +6,7 @@ import { ingest } from "../server/fleet/ingest"
 import { serviceHistory } from "../server/fleet/history"
 import { history } from "../server/fleet/external"
 import { hashKey } from "../server/fleet/keys"
+import { clientStateToService } from "~/utils/fleetAdapter"
 
 const db = sqlClient(freshSql())
 await db.from("systems").insert({ user_id: "owner", name: "app", slug: "app", key_hash: await hashKey("k1") })
@@ -44,6 +45,24 @@ const scope: any = { all: true, systems: new Set(), alertSystems: new Set() }
 const series = (await serviceHistory(db, scope, { id, range: "1h" })).metrics!
 assert.deepEqual([series.CPU, series.MEM, series.DISK, series.CONNS], [[25, 25], [61, 61, 61, 61], [40, 40, 40, 40], [19, 19, 19, 19]])
 assert.deepEqual((await history(db, scope, system_id, id, 60)).points, [25, 25])
+
+// Totals become rates over the CPU's own clock, and the slow answers stay out of history.
+const reading = (cpu: number, bytes: number, more: any = {}) => ({ ...report(cpu, cpu * 0.9), ...more, metrics: { cpuTotalSec: cpu, cpuIdleSec: cpu * 0.9, cpus: 4, netInTotal: bytes, swapBytes: 0, cacheBytes: 2048, diskPct: 40, diskUsedBytes: 900, diskTotalBytes: 1000 } })
+await push(reading(1000, 5000, { traffic: { at, services: [] }, database: { at, totalBytes: 700, cacheHitPct: 99.9, tables: [{ name: "orders", bytes: 500 }], queries: [] } }))
+await push(reading(1240, 11000))
+assert.equal((await row()).data.metrics.netIn, 100, "240 CPU seconds on 4 CPUs is a minute")
+await push(reading(1240, 11000))
+assert.equal((await row()).data.metrics.netIn, 100, "a repeated reading keeps its rate")
+assert.equal((await row()).data.database.tables[0].name, "orders")
+await push(reading(1480, 9))
+assert.equal((await row()).data.metrics.netIn, undefined, "a counter that went back has no rate")
+const rates = (await serviceHistory(db, scope, { id, range: "1h" })).metrics!
+assert.deepEqual([rates["NET IN"], rates.SWAP, rates["MEM CACHE"]], [[100, 100], [0, 0, 0, 0], [2048, 2048, 2048, 2048]])
+const { data: hist2 } = await db.from("client_state_history").select("data").order("created_at")
+assert.ok(hist2.every((h: any) => !("traffic" in h.data) && !("database" in h.data) && !("netInTotal" in (h.data.metrics || {})) && !("cpus" in (h.data.metrics || {}))))
+const shown = clientStateToService({ id, type: "supabase", data: (await row()).data } as any, { id: system_id, name: "app" } as any)
+assert.deepEqual(shown.supabase!.disk!.parts, [{ name: "orders", bytes: 500 }, { name: "Other tables", bytes: 200 }, { name: "WAL and system", bytes: 200 }])
+assert.ok(shown.metrics!.some((m: any) => m.label === "CACHE HITS" && m.value === "99.9%"))
 
 // An advisor error alerts once, and a warning-level one never does.
 await push(report(150, 130, { advisors: advisors(rls, { name: "mutable", title: "x", level: "WARN", count: 1 }) }))
