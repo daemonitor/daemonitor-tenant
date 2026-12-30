@@ -47,8 +47,6 @@ export async function reapStaleServices(db: Db, sql: SqlStorage, now = Date.now(
  * Every report `from` selects, ranked for keeping (`rn`, 1 first): the newest
  * of each hour (or minute), then each one's second newest, and so on. Keeping
  * the first N covers the whole day, where the N newest cover only its end.
- * Deleting the last ranks never changes the ranks before them, so a delete can
- * run in batches.
  */
 function spread(over: "hour" | "minute", per: "day" | "all", from: string) {
   const service = `unique_id, system_id${per === "day" ? ", substr(created_at, 1, 10)" : ""}`
@@ -64,15 +62,16 @@ const KEEP_RECENT = 2000
 export async function thinHistory(sql: SqlStorage, now = Date.now()) {
   const cutoff = iso(now - DAY)
   let removed = 0
-  const batch = (query: string) => {
-    const n = written(sql.exec(query, cutoff, 2000))
-    removed += n
-    return n
+  const thin = async (ranked: string, keep: number) => {
+    // Ranked once: doing it again for every batch is most of the cost.
+    const ids = sql.exec<{ id: string }>(`select id from (${ranked}) where rn > ${keep}`, cutoff).toArray().map((r) => r.id)
+    for (let i = 0; i < ids.length; i += 2000) {
+      removed += written(sql.exec("delete from client_state_history where id in (select value from json_each(?))", JSON.stringify(ids.slice(i, i + 2000))))
+      await yieldToRequests()
+    }
   }
-  while (batch(`delete from client_state_history where id in (
-      select id from (${spread("hour", "day", "where h.created_at < ?")}) where rn > ${KEEP_A_DAY} limit ?)`) > 0) await yieldToRequests()
-  while (batch(`delete from client_state_history where id in (
-      select id from (${spread("minute", "all", "where h.created_at >= ?")}) where rn > ${KEEP_RECENT} limit ?)`) > 0) await yieldToRequests()
+  await thin(spread("hour", "day", "where h.created_at < ?"), KEEP_A_DAY)
+  await thin(spread("minute", "all", "where h.created_at >= ?"), KEEP_RECENT)
   return removed
 }
 
