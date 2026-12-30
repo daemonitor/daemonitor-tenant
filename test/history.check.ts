@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import { freshSql } from "./sqlite"
 import { sqlClient } from "../server/fleet/db"
 import { scopeOf } from "../server/fleet/access"
-import { barSeries, cfHistory, historyBatch, overviewHistory, probes, serviceHistory, systemEvents } from "../server/fleet/history"
+import { barSeries, cfHistory, clock, historyBatch, overviewHistory, probes, serviceHistory, systemEvents } from "../server/fleet/history"
 
 const sql = freshSql()
 const db = sqlClient(sql)
@@ -43,12 +43,15 @@ const grp = (await scopeOf(db, { sub: "grp", email: null, emailVerified: false }
 
 // the board's sparklines
 const batch = await historyBatch(db, sql, owner, "1h")
-assert.ok(batch[os].cpu!.every((v) => v === 75), "os cpu from the delta between samples")
-assert.ok(batch[os].mem!.every((v) => v === 60))
-assert.ok(batch[os].disk!.every((v) => v === 72), "the fullest mount, rounded")
-assert.ok(batch[os].net!.every((v) => v === 7))
-assert.ok(batch[dock].cpu!.every((v) => v === 4), "containers summed and rounded")
-assert.ok(batch[web].val!.every((v) => v === 120))
+const read = (a?: (number | null)[]) => a!.filter((v) => v != null)
+assert.equal(batch[os].mem!.length, 48)
+assert.ok(batch[os].mem!.slice(0, 23).every((v) => v == null) && batch[os].mem!.slice(24).every((v) => v != null), "half an hour of reports fills the right half of an hour")
+assert.ok(read(batch[os].cpu).every((v) => v === 75), "os cpu from the delta between samples")
+assert.ok(read(batch[os].mem).every((v) => v === 60))
+assert.ok(read(batch[os].disk).every((v) => v === 72), "the fullest mount, rounded")
+assert.ok(read(batch[os].net).every((v) => v === 7))
+assert.ok(read(batch[dock].cpu).every((v) => v === 4), "containers summed and rounded")
+assert.ok(read(batch[web].val).every((v) => v === 120))
 assert.equal(batch[zone], undefined, "zones chart their daily threats, not this")
 assert.deepEqual(Object.keys(await historyBatch(db, sql, grp, "1h")), [web], "a group grantee gets only the grouped service")
 
@@ -59,11 +62,39 @@ assert.ok(overview.cpu.at(-1)! > 0)
 // one service's detail
 const detail: any = await serviceHistory(db, owner, { id: dock, range: "1h" })
 assert.deepEqual(Object.keys(detail.containers).sort(), ["db", "web"])
-assert.equal(detail.containers.db.cpu[0], 2.25, "under the point cap, values pass through")
+assert.equal(detail.containers.db.cpu.at(-1), 2.25, "one report in a slot passes through")
 const osDetail: any = await serviceHistory(db, owner, { id: os, range: "1h" })
 assert.equal(osDetail.cpu.length, osDetail.mem.length, "os mem aligned to cpu")
 const zoneDetail: any = await serviceHistory(db, owner, { id: zone, range: "1h" })
 assert.deepEqual(Object.keys(zoneDetail.suspects.byAsn), ["45102"])
+assert.equal(zoneDetail.suspects.total.at(-1), 0.25)
+
+// Readings on an even clock: ten slots of ten, averaged where two land in one.
+{
+  const at = [5, 25, 26, 45, 75, 85]
+  const place = clock(at, 0, 100, 10)
+  assert.deepEqual(place([1, 2, 4, 5, 8, 9]), [1, 2, 3, 4, 5, null, null, 8, 9, 9], "one late report is drawn through, a silence isn't")
+  assert.deepEqual(place([1, 2, 4, undefined, 8, 9]), [1, 2, 3, null, null, null, null, 8, 9, 9], "nor is a report without the reading")
+  assert.deepEqual(clock([15, 45, 75], 0, 100, 10, 3)([0, 3, 6]), [null, 0, 1, 2, 3, 4, 5, 6, 6, 6], "a slower pace is no gap")
+  assert.deepEqual(place([]), [], "no readings, no series")
+}
+// A week with a two minute day at its end: that day takes a seventh of the chart.
+{
+  const week = await state(A, "week", "docker")
+  const now = Date.now(), HOUR = 3_600_000
+  const put = (at: number, cpu: number) => sql.exec("insert into client_state_history (id, unique_id, system_id, type, data, created_at) values (?,?,?,?,?,?)", crypto.randomUUID(), "week", A, "docker", JSON.stringify({ containers: [{ name: "x", cpu }] }), new Date(at).toISOString())
+  for (let h = 24; h < 168; h++) if (h < 72 || h > 96) put(now - h * HOUR - 60_000, 1)
+  for (let m = 0; m < 1440; m += 2) put(now - m * 60_000 - 1000, 50)
+  const cpu = (await serviceHistory(db, owner, { id: week, range: "7d" })).cpu
+  assert.equal(cpu.length, 168, "an hour a point")
+  assert.ok(Math.abs(cpu.filter((v) => (v ?? 0) > 25).length - 24) <= 1, "a day is 24 of them")
+  assert.ok(Math.abs(cpu.filter((v) => v == null).length - 25) <= 1, "a day of silence is a day wide")
+  // More reports than one read takes: still the whole window, up to now.
+  for (let i = 0; i < 6000; i++) put(now - i * 10_000 - 500, 50)
+  const busy = (await serviceHistory(db, owner, { id: week, range: "7d" })).cpu
+  assert.equal(busy.length, 168)
+  assert.deepEqual([busy.at(-1), busy.at(-12), busy[2]], [50, 50, 1])
+}
 assert.deepEqual(await serviceHistory(db, grp, { id: os, range: "1h" }), { cpu: [], mem: [] }, "not yours reads as empty")
 
 // zones: daily traffic and probes
