@@ -84,17 +84,20 @@ export function valueOf(type: string, d: any): number | null {
   return null
 }
 
-/** Bucket-average down to at most `max` points. */
-function downsample(arr: number[], max: number, round = true): number[] {
+/**
+ * Bucket-average down to at most `max` points. A null is a sample without
+ * that reading: it stays out of the average, and a bucket of nothing else stays null.
+ */
+function downsample<T extends number | null>(arr: T[], max: number, round = true): T[] {
   if (arr.length <= max) return arr
   const bucket = arr.length / max
-  const out: number[] = []
+  const out: T[] = []
   for (let i = 0; i < max; i++) {
     const start = Math.floor(i * bucket)
     const end = Math.max(start + 1, Math.floor((i + 1) * bucket))
     let s = 0, n = 0
-    for (let j = start; j < end && j < arr.length; j++) { s += arr[j]; n++ }
-    out.push(n ? (round ? Math.round(s / n) : s / n) : arr[start])
+    for (let j = start; j < end && j < arr.length; j++) { if (arr[j] != null) { s += arr[j]!; n++ } }
+    out.push(n ? (round ? Math.round(s / n) : s / n) as T : arr[start])
   }
   return out
 }
@@ -249,13 +252,13 @@ export async function serviceHistory(db: Db, scope: Scope, q: HistoryQuery) {
   const ports: Record<string, number[]> = {}
   const portTimes: number[] = []
   const boxes = new Map<string, { cpu: number[]; mem: number[]; net: number[] }>()
-  const metricSeries: Record<string, number[]> = {}
+  const metricSeries: Record<string, (number | null)[]> = {}
   const tqSamples: { total: number; by: Map<string, number> }[] = []
   const procs = new Map<string, { cpu: number[]; mem: number[] }>()
   let procSamples = 0
   let samples = 0
   let prev: { idle: number; total: number } | null = null
-  for (const r of rows) {
+  for (const [at, r] of rows.entries()) {
     const d = r.data || {}
     if (cs.type === "cloudflare-domain") {
       const s = d?.domain?.trafficQuality?.suspectNetworks
@@ -268,11 +271,17 @@ export async function serviceHistory(db: Db, scope: Scope, q: HistoryQuery) {
     if (!cs.type.startsWith("cloudflare")) {
       try {
         const service = clientStateToService({ id, type: cs.type, data: d } as any, { id: cs.system_id, name: "" } as any)
-        for (const f of service.supabase?.figures || []) (metricSeries[f.label] ||= []).push(f.value)
+        // Its charts share one clock, so a reading missing from a sample leaves a gap there.
+        const add = (label: string, v: number) => {
+          const s = (metricSeries[label] ||= [])
+          if (cs.type === "supabase") while (s.length < at) s.push(null)
+          s.push(v)
+        }
+        for (const f of service.supabase?.figures || []) add(f.label, f.value)
         for (const m of service.metrics || []) {
           const v = chartValue(String(m.value))
           // A reading that stops being a number (PING DOWN) charts as 0, so the drop shows.
-          if (v != null) (metricSeries[m.label] ||= []).push(v)
+          if (v != null) add(m.label, v)
           else metricSeries[m.label]?.push(0)
         }
       } catch {
@@ -339,6 +348,8 @@ export async function serviceHistory(db: Db, scope: Scope, q: HistoryQuery) {
       if (arr.length > cpu.length) arr.splice(0, arr.length - cpu.length)
     }
   }
+
+  if (cs.type === "supabase") for (const v of Object.values(metricSeries)) while (v.length < rows.length) v.push(null)
 
   return {
     cpu: downsample(cpu, MAX_POINTS),
