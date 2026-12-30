@@ -124,7 +124,8 @@ assert.equal(day2.probes, 7)
   assert.equal((await state("cf-domain-z9")).data.domain.detailedAnalytics.timeseries.length, 3)
   const kept = (await last("cf-domain-z9")).domain
   assert.deepEqual([kept.analytics, kept.detailedAnalytics, kept.probes, kept.name], [{ summary: { totalRequests: 10 } }, undefined, { total: 3 }, "example.com"])
-  const account = sql.exec<{ data: string }>("select data from client_state_history where type = 'cloudflare-account' order by created_at desc limit 1").one()
+  // The pushes above can land in one millisecond, so rowid picks the last one.
+  const account = sql.exec<{ data: string }>("select data from client_state_history where type = 'cloudflare-account' order by created_at desc, rowid desc limit 1").one()
   assert.deepEqual(JSON.parse(account.data).zones, { summary: { total: 1 } })
 
   sql.exec("update cf_zone_daily set updated_at = 'before' where unique_id = 'cf-domain-z9'")
