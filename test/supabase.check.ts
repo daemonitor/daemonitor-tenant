@@ -11,8 +11,9 @@ import { clientStateToService } from "~/utils/fleetAdapter"
 const db = sqlClient(freshSql())
 await db.from("systems").insert({ user_id: "owner", name: "app", slug: "app", key_hash: await hashKey("k1") })
 const pushed: string[] = []
-const push = (body: any) => ingest(db, { push: async (p: any) => { pushed.push(p.title) } } as any,
-  { headers: { "x-system-key": "k1", "x-unique-id": "supabase-abc", "x-type": "supabase" }, body, clientIp: null })
+// Spaced out, so no two history rows share a millisecond and swap places.
+const push = async (body: any) => (await new Promise((r) => setTimeout(r, 3)), ingest(db, { push: async (p: any) => { pushed.push(p.title) } } as any,
+  { headers: { "x-system-key": "k1", "x-unique-id": "supabase-abc", "x-type": "supabase" }, body, clientIp: null }))
 const row = async () => (await db.from("client_states").select("id, system_id, data, status, status_reason").eq("unique_id", "supabase-abc").single()).data
 const open = async () => (await db.from("notifications").select("source_detail, type").is("resolved_at", null).order("source_detail")).data
 
@@ -43,7 +44,7 @@ assert.ok(hist.every((h: any) => !("advisors" in h.data) && !("backup" in h.data
 const { id, system_id } = await row()
 const scope: any = { all: true, systems: new Set(), alertSystems: new Set() }
 const series = (await serviceHistory(db, scope, { id, range: "1h" })).metrics!
-assert.deepEqual([series.CPU, series.MEM, series.DISK, series.CONNS], [[25, 25], [61, 61, 61, 61], [40, 40, 40, 40], [19, 19, 19, 19]])
+assert.deepEqual([series.CPU, series.MEM, series.DISK, series.CONNS], [[null, 25, 25, null], [61, 61, 61, 61], [40, 40, 40, 40], [19, 19, 19, 19]])
 assert.deepEqual((await history(db, scope, system_id, id, 60)).points, [25, 25])
 
 // Totals become rates over the CPU's own clock, and the slow answers stay out of history.
@@ -57,7 +58,7 @@ assert.equal((await row()).data.database.tables[0].name, "orders")
 await push(reading(1480, 9))
 assert.equal((await row()).data.metrics.netIn, undefined, "a counter that went back has no rate")
 const rates = (await serviceHistory(db, scope, { id, range: "1h" })).metrics!
-assert.deepEqual([rates["NET IN"], rates.SWAP, rates["MEM CACHE"]], [[100, 100], [0, 0, 0, 0], [2048, 2048, 2048, 2048]])
+assert.deepEqual([rates["NET IN"], rates.SWAP, rates["MEM CACHE"]], [[...Array(5).fill(null), 100, 100, null], [null, null, null, null, 0, 0, 0, 0], [null, null, null, null, 2048, 2048, 2048, 2048]])
 const { data: hist2 } = await db.from("client_state_history").select("data").order("created_at")
 assert.ok(hist2.every((h: any) => !("traffic" in h.data) && !("database" in h.data) && !("netInTotal" in (h.data.metrics || {})) && !("cpus" in (h.data.metrics || {}))))
 const shown = clientStateToService({ id, type: "supabase", data: (await row()).data } as any, { id: system_id, name: "app" } as any)
