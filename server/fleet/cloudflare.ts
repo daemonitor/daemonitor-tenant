@@ -171,12 +171,12 @@ export function historyData(type: string, data: any): any {
 async function changedDays(client: Db, systemId: string, rows: any[]): Promise<any[]> {
   if (!rows.length) return rows
   const { data, error } = await client.from("cf_zone_daily")
-    .select("unique_id, day, zone, requests, bandwidth, threats, uniques")
+    .select("unique_id, day, zone, requests, bandwidth, threats, uniques, status")
     .eq("system_id", systemId)
     .in("unique_id", [...new Set(rows.map((r) => r.unique_id))])
     .gte("day", rows.reduce((min, r) => (r.day < min ? r.day : min), rows[0].day))
   if (error) return rows
-  const text = (r: any) => JSON.stringify([r.zone, r.requests, r.bandwidth, r.threats, r.uniques])
+  const text = (r: any) => JSON.stringify([r.zone, r.requests, r.bandwidth, r.threats, r.uniques, r.status ?? null])
   const stored = new Map((data || []).map((r: any) => [`${r.unique_id}|${r.day}`, text(r)]))
   return rows.filter((r) => stored.get(`${r.unique_id}|${r.day}`) !== text(r))
 }
@@ -756,6 +756,7 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
                         bandwidth: Number(t.bandwidth) || 0,
                         threats: Number(t.threats) || 0,
                         uniques: Number(t.uniques) || 0,
+                        status: t.status ? Object.fromEntries(['2xx', '3xx', '4xx', '5xx'].map((k) => [k, Number(t.status[k]) || 0])) : null,
                         updated_at: new Date().toISOString(),
                     })
                 }

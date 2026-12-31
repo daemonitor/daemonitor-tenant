@@ -2,7 +2,8 @@
 // stack = a registered system; service = one client_state (a CF project/domain/worker,
 // an OS/PM2 host metric, a website check, etc.). Pure functions — no store access.
 
-import type { Level, Service, Unit, Metric, EventLine, ServiceLink, DiskInfo, ProcessInfo, CloudflareDetail, AdsenseDetail, Ga4Detail, CostDetail, SupabaseDetail } from '~/types/fleet'
+import type { Level, Service, Unit, Metric, EventLine, ServiceLink, DiskInfo, ProcessInfo, CloudflareDetail, AdsenseDetail, Ga4Detail, CostDetail, RankedDetail, AdminsDetail, CameraDetail, SupabaseDetail } from '~/types/fleet'
+import type { SiteCheck, WebReport } from '~/utils/siteCheck'
 // Explicit import (not just Nuxt app auto-import): this module is also imported
 // from the tenant (tenant/server/fleet/external.ts), and the server does not
 // auto-import app-level utils/, so these would be undefined server-side otherwise.
@@ -31,9 +32,9 @@ const WORD: Record<Level, string> = { ok: 'ONLINE', warn: 'DEGRADED', crit: 'ERR
 // Worker analytics only list scripts with traffic in the last 24h — so a gap in
 // updates says nothing about health. Treated separately from the OFFLINE rule.
 const CF_INVENTORY = new Set(['cloudflare-project', 'cloudflare-worker-script'])
-// A Worker drops out of the analytics push once it serves no traffic; past this
-// much silence its last-known request/error counts are history, not current.
-const CF_WORKER_IDLE_AFTER = 26 * 3600
+// Past this much silence a Worker's last-known request/error counts are history,
+// not current, and the row says nobody has reported it.
+const CF_WORKER_SILENT_AFTER = 26 * 3600
 
 function secondsSince(ts?: string | number | null): number {
   if (!ts) return 0
@@ -122,13 +123,19 @@ interface Mapped {
   disks?: DiskInfo[]
   processes?: ProcessInfo[]
   cf?: CloudflareDetail
+  web?: WebReport
   adsense?: AdsenseDetail
   ga4?: Ga4Detail
   cost?: CostDetail
   supabase?: SupabaseDetail
   trends?: string[]
-  /** Set when the record is dormant rather than reporting — shown in place of the status word. */
+  ranked?: RankedDetail
+  admins?: AdminsDetail
+  camera?: CameraDetail
+  /** Reporting and healthy with nothing to do: said in place of ONLINE, the level stays. */
   idleWord?: string
+  /** The record stopped updating, so its last status can't be trusted: standby, with this word. */
+  silentWord?: string
   memBytes?: number
   memory?: Service['memory']
   restarts?: number
@@ -150,7 +157,7 @@ function fmtUptime(secs: number): string {
 
 export const COST_PROVIDER_LABEL: Record<string, string> = {
   openai: 'OpenAI', anthropic: 'Anthropic', aws: 'AWS', vercel: 'Vercel', fastly: 'Fastly', vultr: 'Vultr',
-  cloudflare: 'Cloudflare', posthog: 'PostHog', gcp: 'Google Cloud', workspace: 'Google Workspace', 'google-ads': 'Google Ads', 'meta-ads': 'Meta Ads',
+  cloudflare: 'Cloudflare', digitalocean: 'DigitalOcean', posthog: 'PostHog', gcp: 'Google Cloud', workspace: 'Google Workspace', 'google-ads': 'Google Ads', 'meta-ads': 'Meta Ads',
 }
 
 const COST_BILLING_URL: Record<string, string> = {
@@ -159,7 +166,7 @@ const COST_BILLING_URL: Record<string, string> = {
   fastly: 'https://manage.fastly.com/account/billing', vultr: 'https://my.vultr.com/billing/', cloudflare: 'https://dash.cloudflare.com/?to=/:account/billing',
   posthog: 'https://us.posthog.com/organization/billing', gcp: 'https://console.cloud.google.com/billing/reports',
   workspace: 'https://admin.google.com/ac/billing/subscriptions', 'google-ads': 'https://ads.google.com/aw/billing',
-  'meta-ads': 'https://business.facebook.com/billing_hub',
+  'meta-ads': 'https://business.facebook.com/billing_hub', digitalocean: 'https://cloud.digitalocean.com/account/billing',
 }
 
 /**
@@ -219,18 +226,53 @@ function adsenseMetrics(d: any, ok: boolean, currency = 'USD'): Metric[] {
  * account's totals would read as the site's.
  * For display only: a group grant still lets its grantee read the whole row.
  */
+/**
+ * WordPress administrators for the detail table. "Inside" is the site's own
+ * domain plus the email domain most of its admins share, so a company's staff
+ * on its sister site don't all read as outsiders.
+ * ponytail: majority domain is a guess; a per-site allowlist in config if it misjudges.
+ */
+export function wpAdmins(admins: any[], suspKeys: Set<string>, site?: string): AdminsDetail {
+  const dom = (e: string) => e.split('@')[1]?.toLowerCase() || ''
+  let host = ''
+  try { host = new URL(/^https?:/.test(site || '') ? String(site) : `https://${site}`).hostname.replace(/^www\./, '') } catch { /* no site */ }
+  const own = host.split('.').slice(-2).join('.')
+  const counts = new Map<string, number>()
+  for (const a of admins) { const d = dom(String(a.email || '')); if (d) counts.set(d, (counts.get(d) || 0) + 1) }
+  const common = [...counts].sort((x, y) => y[1] - x[1])[0]?.[0]
+  const inside = [...new Set([own, common].filter(Boolean) as string[])]
+  const isInside = (d: string) => inside.some((i) => d === i || d.endsWith(`.${i}`))
+  return {
+    inside,
+    rows: admins.map((a) => {
+      const login = String(a.login || a.email || a.id || 'admin')
+      const email = String(a.email || '')
+      const service = suspKeys.has(String(a.login || a.email || a.id).toLowerCase())
+      return { login, email, registered: a.registered ?? null, flag: service ? 'service' : email && !isInside(dom(email)) ? 'outside' : null }
+    }),
+  }
+}
+
+const bareHost = (x: string) => String(x || '').trim().toLowerCase().replace(/^www\./, '')
+
+/**
+ * Google Analytics: the property whose web stream is this domain. An old copy
+ * of a site's property can claim the same stream, so the busiest one is the site.
+ * A stream's URL can go stale when a site moves (TechPlus still says
+ * techplusexpo.com), so failing that, the property reporting pages on this host.
+ */
+export function gaPropertyFor(props: any[], domain: string): any | undefined {
+  const busiest = (list: any[]) => [...list].sort((x, y) => (y.last7?.users || 0) - (x.last7?.users || 0))[0]
+  const onHost = (p: any) => [...(p.pages?.popular || []), ...(p.pages?.trending || [])].some((x: any) => bareHost(x.host) === bareHost(domain))
+  return busiest(props.filter((p) => (p.domains || []).some((d: string) => bareHost(d) === bareHost(domain)))) ?? busiest(props.filter(onHost))
+}
+
 export function scopeToDomain(s: Service, domain?: string | null): Service {
   if (!domain) return s
-  const host = (x: string) => x.trim().toLowerCase().replace(/^www\./, '')
-  // Google Analytics: the property whose web stream is this domain. An old copy
-  // of a site's property can claim the same stream, so the busiest one is the site.
-  // A stream's URL can go stale when a site moves (TechPlus still says
-  // techplusexpo.com), so failing that, the property reporting pages on this host.
+  const host = bareHost
   if (s.ga4) {
     const props = s.ga4.accounts.flatMap((x) => (x.properties || []) as any[])
-    const busiest = (list: any[]) => list.sort((x, y) => (y.last7?.users || 0) - (x.last7?.users || 0))[0]
-    const onHost = (p: any) => [...(p.pages?.popular || []), ...(p.pages?.trending || [])].some((x: any) => host(x.host) === host(domain))
-    const prop = busiest(props.filter((p) => (p.domains || []).some((d: string) => host(d) === host(domain)))) ?? busiest(props.filter(onHost))
+    const prop = gaPropertyFor(props, domain)
     const own = (list?: any[]) => (list || []).filter((p) => host(p.host) === host(domain))
     const show = (n?: number) => (prop ? compact(n || 0) : '—')
     // With figures present, warn only ever means some properties failed, and that
@@ -245,6 +287,7 @@ export function scopeToDomain(s: Service, domain?: string | null): Service {
       unitLabel: '',
       units: [],
       ga4: undefined,
+      ranked: undefined,
       ga4Site: prop ? { activeNow: prop.activeNow, yesterday: prop.yesterday, last7: prop.last7, users: prop.daily?.users ?? [], popular: own(prop.pages?.popular), trending: own(prop.pages?.trending) } : undefined,
     } as Service
   }
@@ -288,7 +331,7 @@ function supabaseDetail(d: any): SupabaseDetail {
   const parts = tables.length
     ? [...tables, { name: 'Other tables', bytes: dbBytes - listed }, { name: 'WAL and system', bytes: used - Math.max(dbBytes, listed) }]
     : dbBytes ? [{ name: 'Database', bytes: dbBytes }, { name: 'WAL and system', bytes: used - dbBytes }] : [{ name: 'Used', bytes: used }]
-  const disk = used > 0 && size > 0 ? { used, total: size, level, at: db?.at, parts: parts.filter((p) => p.bytes > 0) } : undefined
+  const disk = used > 0 && size > 0 ? { used, total: size, level, ...(Number(d.diskWarnPct) ? { warn: Number(d.diskWarnPct) } : {}), at: db?.at, parts: parts.filter((p) => p.bytes > 0) } : undefined
 
   const queries = Array.isArray(db?.queries) ? { at: db.at, rows: db.queries.map((q: any) => ({ ...q, label: queryLabel(q.query) })) } : undefined
   const traffic = Array.isArray(d.traffic?.services) ? d.traffic : undefined
@@ -302,7 +345,7 @@ function metric(label: string, value: string, level: Level = 'standby'): Metric 
 // Compact HTTP-status segments (2xx/3xx/4xx/5xx) for a stat card's mini bar.
 // Colors match the fuller breakdown in DetailCloudflare. Returns undefined when
 // there's no status data so the card can fall back to a plain text metric.
-const STATUS_SEG_COLOR: Record<string, string> = {
+export const STATUS_SEG_COLOR: Record<string, string> = {
   '2xx': '#3fb950', '3xx': '#2f81f7', '4xx': '#d29922', '5xx': '#f85149',
 }
 function statusSegments(sc?: Record<string, number>): Metric['segments'] {
@@ -313,6 +356,35 @@ function statusSegments(sc?: Record<string, number>): Metric['segments'] {
   return keys
     .map((k) => ({ key: k, count: Number(c[k]) || 0, pct: ((Number(c[k]) || 0) / total) * 100, color: STATUS_SEG_COLOR[k] }))
     .filter((s) => s.pct > 0)
+}
+
+/**
+ * The tiles worth a history chart, by type: readings that move. Versions, limits
+ * and states stay tiles. Hosts (`hasBars`) and Supabase name their own.
+ */
+const CHARTED: Record<string, RegExp> = {
+  docker: /^(CPU|MEM|NET|DISK I\/O)$/,
+  lxc: /^(CPU|MEM|NET|DISK I\/O)$/,
+  // Its CPU and network come with the host series; memory is in bytes, so it doesn't.
+  'lxc-container': /^MEM$/,
+  'digitalocean-droplet': /^(CPU|MEM|DISK)$/,
+  'digitalocean-database': /^(CPU|MEM|DISK)$/,
+  'digitalocean-app': /^(CPU|MEM)$/,
+  device: /^(PING|CPU|RAM|CPU °C|SYS °C|FAN|CLIENTS|LOAD|LOAD\/CORE|NET .*)$/,
+  web: /^(LATENCY|ORIGIN MS)$/,
+  website: /^(LATENCY|ORIGIN MS)$/,
+  nagios: /^(?!STATE$|RAN IN$)/,
+  appactivity: /^(USERS|SIGNUPS|SIGNED IN|LOGINS)/,
+  logwatch: /^(LINES|BATCH|XMLRPC|WEBSHELL|ADMIN LOGINS)/,
+  laravel: /^(QUEUED|FAILED 1H|LOG ERRORS)$/,
+  patroni: /^(LAG|MEMBERS)$/,
+  workspace: /^(USED|DRIVE|GMAIL|PHOTOS)$/,
+  indexing: /^(INDEXED|NOT INDEXED)$/,
+}
+export function chartedMetrics(type: string, metrics: Metric[] = []): string[] | undefined {
+  const worth = CHARTED[type]
+  const labels = worth ? metrics.map((m) => m.label).filter((l) => worth.test(l)) : []
+  return labels.length ? labels : undefined
 }
 
 /** Health level for a single docker/lxc container. */
@@ -642,7 +714,7 @@ function mapByType(cs: CS): Mapped {
         ? dom.turnstile
         : undefined
 
-      const cf: CloudflareDetail = {
+      const cf: CloudflareDetail & { site?: SiteCheck } = {
         cacheHitRatio: cacheHit,
         bandwidthSaved: s.bandwidthSaved,
         encryptedShare: s.encryptedShare,
@@ -651,8 +723,8 @@ function mapByType(cs: CS): Mapped {
         statusClasses: s.statusClasses,
         topCountries: Array.isArray(s.topCountries) ? s.topCountries : undefined,
         countries24h: Array.isArray(s.countries24h) ? s.countries24h : undefined,
-        // `unavailable` is a third state alongside data and error: the plan
-        // can't serve firewall events, so the panel says which plan it needs
+        // `unavailable` is a third state alongside data and error: an older
+        // reporter skipped this Free zone, so the panel says to update it
         // rather than falling through to "no events in window", which would
         // read as "you're clean" when it means "we can't see".
         security: sec.totalEvents != null || sec.error || sec.unavailable ? sec : undefined,
@@ -665,6 +737,8 @@ function mapByType(cs: CS): Mapped {
         pageviews: typeof s.pageviews === 'number' && s.pageviews > 0 ? s.pageviews : undefined,
         visits: typeof s.visits === 'number' && s.visits > 0 ? s.visits : undefined,
         timeseries: ts.length ? ts : undefined,
+        // Whether visitors can load it: the reporter's requests and the tenant's verdict on them.
+        site: Array.isArray(dom.site?.checks) && dom.siteDown !== undefined ? { checks: dom.site.checks, down: dom.siteDown } : undefined,
       }
 
       return {
@@ -759,6 +833,19 @@ function mapByType(cs: CS): Mapped {
                 })),
             }
           : {}),
+        ranked: byScript.length ? {
+          label: 'WORKERS · 24H',
+          legend: [{ label: 'Requests', color: '#58a6ff' }, { label: 'Errors', color: '#f85149' }],
+          note: 'bar = share of the busiest Worker',
+          rows: byScript.map((s) => ({
+            key: String(s.script || 'worker'),
+            name: String(s.script || 'worker'),
+            parts: [Math.max(0, (s.requests || 0) - (s.errors || 0)), s.errors || 0],
+            value: `${compact(s.requests || 0)} reqs`,
+            aside: (s.errors || 0) > 0 ? `${s.errors} err` : 'ok',
+            href: d.account && s.script ? `${CF_DASH}/${d.account}/workers/services/view/${s.script}/production` : undefined,
+          })),
+        } : undefined,
         events: erroring.slice(0, 5).map((s) => ({
           time: '24h',
           severity: 'warn' as Level,
@@ -946,6 +1033,11 @@ function mapByType(cs: CS): Mapped {
       }
       return {
         ...base,
+        web: {
+          url: String(d.url || ''), status: Number(d.status) || 0, error: d.error ? String(d.error).slice(0, 200) : undefined,
+          content: d.hasAnyUnexpectedStrings === true || d.hasAllExpectedStrings === false,
+          originOnly: d.originOnly === true, originDown: !!origin && !originOk,
+        },
         name: d.name || d.url || 'web check',
         kindLabel: origin ? 'Web check · origin' : 'Web check',
         badge: 'http',
@@ -1028,6 +1120,7 @@ function mapByType(cs: CS): Mapped {
             kind: 'admin',
           }
         }),
+        admins: admins.length ? wpAdmins(admins, suspKeys, d.url || d.site) : undefined,
       }
     }
 
@@ -1108,6 +1201,20 @@ function mapByType(cs: CS): Mapped {
           kind: 'GA4 property',
         })),
         ga4: ok ? { accounts } : undefined,
+        ranked: ok && props.length ? {
+          label: 'PROPERTIES',
+          legend: [{ label: 'Users, last 7 days', color: '#58a6ff' }],
+          note: 'bar = share of the busiest property',
+          rows: props.map((p) => ({
+            key: String(p.id),
+            name: String(p.name),
+            parts: [p.last7?.users || 0],
+            value: compact(p.last7?.users || 0),
+            aside: `${compact(p.today?.users || 0)} today`,
+            title: `Today ${p.today?.users ?? 0} users · active now ${p.activeNow ?? '—'} · 7 days ${p.last7?.sessions ?? 0} sessions, ${p.last7?.views ?? 0} views`,
+            error: p.error ? `Reports failed: ${p.error}` : undefined,
+          })),
+        } : undefined,
       }
     }
 
@@ -1129,7 +1236,8 @@ function mapByType(cs: CS): Mapped {
           ...(pct != null ? [metric('FULL', `${pct}%`, lvl)] : []),
           ...parts.map((p) => metric(String(p.name).toUpperCase(), fmtBytes(p.bytes), 'ok')),
         ],
-        // Each account's share of the pool, biggest first.
+        // Each account's share of the pool. The detail views draw `ranked` as bars;
+        // units stay for the board's LED strip and XR.
         unitLabel: users.length ? 'USERS' : '',
         units: users.map((u) => ({
           name: String(u.email),
@@ -1138,6 +1246,23 @@ function mapByType(cs: CS): Mapped {
           level: 'ok' as Level,
           kind: 'user',
         })),
+        ranked: users.length ? {
+          label: 'USERS',
+          legend: [{ label: 'Drive', color: '#58a6ff' }, { label: 'Gmail', color: '#db6d28' }, { label: 'Photos', color: '#2ea39a' }],
+          note: 'bar = share of the biggest account · % = share of used',
+          rows: users.map((u) => {
+            const b = Number(u.bytes) || 0
+            const p = Number(d.usedBytes) ? (b / Number(d.usedBytes)) * 100 : 0
+            return {
+              key: String(u.email),
+              name: String(u.email),
+              parts: [Number(u.drive) || 0, Number(u.gmail) || 0, Number(u.photos) || 0],
+              value: fmtBytes(b),
+              aside: p >= 10 ? `${Math.round(p)}%` : p >= 0.1 ? `${p.toFixed(1)}%` : '<0.1%',
+              title: `Drive ${fmtBytes(Number(u.drive) || 0)} · Gmail ${fmtBytes(Number(u.gmail) || 0)} · Photos ${fmtBytes(Number(u.photos) || 0)}`,
+            }
+          }),
+        } : undefined,
       }
     }
 
@@ -1242,30 +1367,27 @@ function mapByType(cs: CS): Mapped {
     case 'cloudflare-worker-script': {
       // One Cloudflare Worker as its own service (24h requests/errors).
       const sc = d.script || {}
-      // A Worker only appears in the per-script analytics while it is serving
-      // traffic. Once the record stops updating, the numbers it holds are the
-      // last busy window, not now — show it idle with zeroes instead.
-      // Two ways to have no traffic. The record may have stopped updating (an
-      // older reporter that only knew about workers which ran), or it may be
-      // current and simply report zero — a deployed worker nobody is calling.
-      // Both read IDLE; the second is the honest one and is now the common case.
-      const stale = secondsSince(cs.updated_at) > CF_WORKER_IDLE_AFTER
+      // Zero requests on a current record is a healthy Worker nobody is calling.
+      // A record that stopped updating says nothing about now, so its old
+      // figures read as zeroes and the row says how long it has been silent.
+      const age = secondsSince(cs.updated_at)
+      const stale = age > CF_WORKER_SILENT_AFTER
       const errors = stale ? 0 : Number(sc.errors) || 0
       const requests = stale ? 0 : Number(sc.requests) || 0
-      const idle = stale || requests === 0
       const rate = requests > 0 ? (errors / requests) * 100 : 0
       // The ERRORS tile counts the 24h window but is coloured by the RECENT one,
       // to match how the server judges health. Otherwise a worker the server
       // calls online would still show a red ERRORS tile for the rest of the day
       // over a fault that's already fixed.
-      const recentErrors = idle ? 0 : Number(sc.recentErrors) || 0
+      const recentErrors = stale ? 0 : Number(sc.recentErrors) || 0
       const erroringNow = sc.recentErrors !== undefined ? recentErrors > 0 : errors > 0
       return {
         ...base,
         name: sc.name || sc.id || 'worker',
         kindLabel: 'Cloudflare · Worker',
         badge: 'worker',
-        idleWord: idle ? 'IDLE · no traffic 24h' : undefined,
+        idleWord: !stale && requests === 0 ? 'IDLE · no traffic 24h' : undefined,
+        silentWord: stale ? `NO REPORT · ${fmtAge(age)}` : undefined,
         metrics: [
           metric('REQUESTS', compact(requests), 'ok'),
           metric('ERRORS', String(errors), erroringNow ? 'crit' : 'ok'),
@@ -1358,6 +1480,63 @@ function mapByType(cs: CS): Mapped {
       }
     }
 
+    case 'forge': {
+      // One card per Forge server, from the Forge API (ForgePlugin). The
+      // failing site, process or heartbeat is named in the row's reason.
+      if (d.error || d.reachable === false) {
+        return { ...base, name: d.name || 'Forge', kindLabel: 'Laravel Forge', badge: 'forge', metrics: [metric('API', 'UNREACHABLE', 'crit')] }
+      }
+      const sites: any[] = Array.isArray(d.sites) ? d.sites : []
+      const procs: any[] = Array.isArray(d.processes) ? d.processes : []
+      const beats: any[] = sites.flatMap((x) => x.heartbeats || [])
+      const alerting = (Array.isArray(d.monitors) ? d.monitors : []).filter((m: any) => m.state === 'ALERT')
+      const failed = sites.filter((x) => ['failed', 'failed-build'].includes(x.lastDeploy?.status) || x.status === 'failed').length
+      const deploying = sites.filter((x) => ['deploying', 'pending', 'queued'].includes(x.lastDeploy?.status)).length
+      const procsDown = procs.filter((p) => ['fatal', 'backoff', 'exited', 'stopped'].includes(p.status)).length
+      const missing = beats.filter((h) => h.status === 'missing').length
+      return {
+        ...base,
+        name: d.name || 'Forge',
+        kindLabel: `Laravel Forge${d.provider ? ` · ${d.provider}` : ''}`,
+        badge: 'forge',
+        metrics: [
+          metric('SITES', `${sites.length - failed}/${sites.length}`, failed ? 'warn' : 'ok'),
+          ...(deploying ? [metric('DEPLOYING', String(deploying), 'ok')] : []),
+          ...(procs.length ? [metric('PROCESSES', `${procs.length - procsDown}/${procs.length}`, procsDown ? 'crit' : 'ok')] : []),
+          ...(beats.length ? [metric('HEARTBEATS', `${beats.length - missing}/${beats.length}`, missing ? 'warn' : 'ok')] : []),
+          ...(alerting.length ? [metric('MONITOR', alerting.map((m: any) => String(m.type).replace(/_/g, ' ')).join(', ').toUpperCase(), 'warn')] : []),
+          ...(d.phpVersion ? [metric('PHP', String(d.phpVersion).replace(/^php(\d)(\d+)$/, '$1.$2'), 'ok')] : []),
+        ],
+      }
+    }
+
+    case 'laravel': {
+      // A Laravel app's own push (the daemonitor/laravel composer package).
+      if (d.error) {
+        return { ...base, name: d.app || 'Laravel', kindLabel: 'Laravel', badge: 'laravel', metrics: [metric('APP', 'ERROR', 'crit')] }
+      }
+      const queues: any[] = Array.isArray(d.queues) ? d.queues : []
+      const waiting = queues.reduce((n, q) => n + (Number(q.size) || 0), 0)
+      const backlog = queues.some((q) => typeof q.size === 'number' && q.size >= (Number(d.queueWarn) || Infinity))
+      const failures = d.failures || {}
+      return {
+        ...base,
+        name: d.app || 'Laravel',
+        kindLabel: `Laravel${d.env ? ` · ${d.env}` : ''}`,
+        badge: 'laravel',
+        metrics: [
+          metric('DATABASE', failures.database ? 'DOWN' : 'OK', failures.database ? 'crit' : 'ok'),
+          ...(queues.length ? [metric('QUEUED', compact(waiting), backlog ? 'warn' : 'ok')] : []),
+          ...(typeof d.failedLastHour === 'number' ? [metric('FAILED 1H', String(d.failedLastHour), d.failedLastHour ? 'warn' : 'ok')] : []),
+          ...(d.horizon ? [metric('HORIZON', String(d.horizon).toUpperCase(), d.horizon === 'running' ? 'ok' : d.horizon === 'paused' ? 'warn' : 'crit')] : []),
+          ...(failures.cache ? [metric('CACHE', 'DOWN', 'warn')] : []),
+          ...(d.maintenance ? [metric('MODE', 'MAINTENANCE', 'warn')] : []),
+          ...(typeof d.logErrors === 'number' ? [metric('LOG ERRORS', String(d.logErrors), 'ok')] : []),
+          ...(d.laravel ? [metric('LARAVEL', String(d.laravel).split('.')[0], 'ok')] : []),
+        ],
+      }
+    }
+
     case 'supabase': {
       // One card per cloud project. Either source may be missing (health needs
       // an access token, the figures its Logs permission or a secret key), so every metric is
@@ -1403,7 +1582,7 @@ function mapByType(cs: CS): Mapped {
           kind: 'service',
           ...(s.error ? { hover: String(s.error) } : {}),
         })),
-        ...(d.metricsGap ? {} : { trends: ['CPU', 'MEM', 'DISK', 'CONNS', 'NET IN', 'NET OUT', 'DISK READ', 'DISK WRITE', 'IOPS', 'MEM CACHE', 'SWAP', 'COMMITTED'] }),
+        ...(d.metricsGap ? {} : { trends: ['CPU', 'MEM', 'DISK', 'CONNS', 'DB SIZE', 'NET IN', 'NET OUT', 'DISK READ', 'DISK WRITE', 'IOPS', 'MEM CACHE', 'SWAP', 'COMMITTED'] }),
         supabase: supabaseDetail(d),
       }
     }
@@ -1534,6 +1713,25 @@ function mapByType(cs: CS): Mapped {
       }
     }
 
+    case 'camera':
+      return {
+        ...base,
+        name: d.name || 'camera',
+        kindLabel: 'Camera',
+        badge: 'camera',
+        camera: {
+          driver: String(d.driver || 'snapshot'),
+          host: d.host || undefined,
+          // The plugin reports milliseconds.
+          frameInterval: Number(d.frameInterval) / 1000 || 10,
+          width: Number(d.width) || undefined,
+          height: Number(d.height) || undefined,
+          bytes: Number(d.bytes) || undefined,
+          fetchMs: Number(d.fetchMs) || undefined,
+          error: d.error || undefined,
+        },
+      }
+
     default:
       return { ...base, name: d?.name || cs.type, kindLabel: cs.type, badge: cs.type }
   }
@@ -1639,6 +1837,25 @@ export function serviceLinks(cs: CS): ServiceLink[] {
       break
     case 'ga4':
       admin('Google Analytics', 'https://analytics.google.com/', 'i-heroicons-chart-bar-20-solid')
+      break
+    case 'digitalocean':
+      admin('DigitalOcean', 'https://cloud.digitalocean.com/', 'i-heroicons-cloud-20-solid')
+      break
+    case 'digitalocean-droplet':
+      if (d.id) admin('DigitalOcean droplet', `https://cloud.digitalocean.com/droplets/${d.id}`, 'i-heroicons-server-20-solid')
+      break
+    case 'digitalocean-database':
+      if (d.id) admin('DigitalOcean database', `https://cloud.digitalocean.com/databases/${d.id}`, 'i-heroicons-circle-stack-20-solid')
+      break
+    case 'digitalocean-app':
+      if (/^https:\/\//.test(String(d.url || ''))) admin('Open app', String(d.url), 'i-heroicons-arrow-top-right-on-square-20-solid')
+      if (d.id) admin('DigitalOcean app', `https://cloud.digitalocean.com/apps/${d.id}`, 'i-heroicons-cloud-20-solid')
+      break
+    case 'forge':
+      admin('Laravel Forge', 'https://forge.laravel.com/', 'i-heroicons-server-stack-20-solid')
+      break
+    case 'laravel':
+      if (/^https:\/\//.test(String(d.url || ''))) admin('Open app', String(d.url), 'i-heroicons-arrow-top-right-on-square-20-solid')
       break
     case 'supabase':
       if (d.ref) admin('Supabase', `https://supabase.com/dashboard/project/${d.ref}`, 'i-heroicons-circle-stack-20-solid')
@@ -1786,9 +2003,9 @@ export function clientStateToService(cs: CS, sys: Sys, cluster?: ClusterMemberHi
   // Cloudflare inventory records (a Pages project, a Worker script) are not
   // heartbeats — there is no agent on the other end to go quiet. A record stops
   // updating because the resource left this push (Pages/zones are modulo-sharded)
-  // or because a Worker served no traffic in the analytics window. Neither means
-  // "down", so these never take the OFFLINE word; mapByType marks a traffic-less
-  // Worker IDLE, and resources deleted at Cloudflare are archived at ingest.
+  // or because an older reporter leaves out Workers with no traffic. Neither means
+  // "down", so these never take the OFFLINE word; mapByType marks a long-silent
+  // Worker NO REPORT, and resources deleted at Cloudflare are archived at ingest.
   // A member of a cluster that isn't holding the service is not offline, and
   // this is where saying so used to go wrong: `summarized-renderer` is pinned to
   // the current Patroni leader, so on the other two Pis the project is stopped
@@ -1802,8 +2019,10 @@ export function clientStateToService(cs: CS, sys: Sys, cluster?: ClusterMemberHi
   } else if (age > staleAfter && !CF_INVENTORY.has(cs.type)) {
     level = 'crit'
     statusWord = `OFFLINE · ${fmtAge(age)}`
-  } else if (m.idleWord) {
+  } else if (m.silentWord) {
     level = 'standby'
+    statusWord = m.silentWord
+  } else if (m.idleWord && level === 'ok') {
     statusWord = m.idleWord
   }
   return {
@@ -1853,11 +2072,16 @@ export function clientStateToService(cs: CS, sys: Sys, cluster?: ClusterMemberHi
     lastReport: fmtAge(age),
     links: serviceLinks(cs),
     cf: m.cf,
+    // Silent past its window: its last answer is old news, not the site's state.
+    web: m.web && { ...m.web, stale: level === 'crit' && statusWord.startsWith('OFFLINE') },
     adsense: m.adsense,
     cost: m.cost,
     supabase: m.supabase,
-    trends: m.trends,
+    trends: m.trends ?? chartedMetrics(cs.type, m.metrics),
+    ranked: m.ranked,
+    admins: m.admins,
     ga4: m.ga4,
+    camera: m.camera,
     indexing: m.indexing,
     unitOkWord: m.unitOkWord,
     // An account-level summary stands for its whole stack (zones, Pages projects,
