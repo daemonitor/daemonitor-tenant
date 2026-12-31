@@ -291,4 +291,19 @@ await cf("v", 522); await cf("v", 522); await web("v", 522)
 assert.deepEqual(titles(), ["HERETIC: v.example is down", "checker: v check failed"])
 globalThis.fetch = realFetch
 
+// Traffic by hostname: whole in its own table, slim on the record, absent from history.
+{
+  const row = { host: "a.example.com", total: 3, daily: [1, 2], bytes: [10, 20], status: { "5xx": [0, 2] } }
+  const stored = async () => (await db.from("cf_zone_hosts").select("data").eq("unique_id", "cf-domain-z1").maybeSingle()).data
+  await push({ domains: [zone("active", { hosts: { start: today, rows: [row] } })] })
+  assert.deepEqual((await stored()).data.rows, [row])
+  assert.deepEqual((await state("cf-domain-z1")).data.domain.hosts, { start: today, rows: [{ host: "a.example.com", total: 3, daily: [1, 2] }] })
+  const { data: past } = await db.from("client_state_history").select("data").eq("unique_id", "cf-domain-z1")
+  assert.ok(past.length && past.every((h: any) => h.data.domain.hosts === undefined))
+  // A failed read, or an older reporter's bare counts, leaves the last good one.
+  await push({ domains: [zone("active", { hosts: { error: "no" } })] })
+  await push({ domains: [zone("active", { hosts: { rows: [{ host: "b.example.com", total: 1, daily: [1] }] } })] })
+  assert.deepEqual((await stored()).data.rows, [row])
+}
+
 console.log("cloudflare.check: ok")
