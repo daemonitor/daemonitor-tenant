@@ -34,7 +34,7 @@ const TABLES: Record<string, string> = {
   cf_zone_daily: `
     system_id uuid !, unique_id text !, day text !, zone text,
     requests int ! =0, bandwidth int ! =0, threats int ! =0, uniques int ! =0,
-    updated_at ts ! =now, probes int, probes_cms int, probes_served int, probe_paths json`,
+    updated_at ts ! =now, probes int, probes_cms int, probes_served int, probe_paths json, status json`,
   notifications: `
     id uuid !, user_id uuid !, system_id uuid, title text !, message text !,
     type text ! ='info', source text ='system', source_detail text,
@@ -182,7 +182,11 @@ function createTable(table: string, spec: string): string {
  * A change to TABLES needs its ALTERs appended here; test/schema.check.ts
  * compares the result with what TABLES describes.
  */
-export const MIGRATIONS: string[][] = [V1]
+export const MIGRATIONS: string[][] = [
+  V1,
+  // Requests by status class for the day: {"2xx":n,...}.
+  ["alter table cf_zone_daily add column status text"],
+]
 
 /** The schema TABLES describes, built fresh. Only for the check. */
 export const CURRENT_DDL = (): string[] => [...Object.entries(TABLES).map(([t, spec]) => createTable(t, spec)), ...INDEXES]

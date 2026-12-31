@@ -117,6 +117,21 @@ export function clock(times: number[], from: number, to: number, n: number, brid
   }
 }
 
+/** Which kind of answer a web check got. `none` is no answer: a timeout, a refused connection. */
+function statusClass(d: any): string {
+  const code = Number(d?.status) || 0
+  return code >= 200 && code < 600 ? `${Math.floor(code / 100)}xx` : "none"
+}
+
+/** How many reports of each kind fall in each slot. A slot without reports is null in all of them. */
+export function countSlots(times: number[], kinds: string[], from: number, to: number, n: number): Record<string, (number | null)[]> {
+  const slots = times.map((t) => Math.max(0, Math.min(n - 1, Math.floor(((t - from) / (to - from)) * n))))
+  const out = Object.fromEntries([...new Set(kinds)].map((k) => [k, Array<number | null>(n).fill(null)]))
+  slots.forEach((s) => { for (const a of Object.values(out)) a[s] ??= 0 })
+  slots.forEach((s, i) => { out[kinds[i]!]![s]!++ })
+  return out
+}
+
 async function visibleStates(db: Db, scope: Scope, types: string[]): Promise<Pair[]> {
   let q = db.from("client_states").select("id, unique_id, system_id, type").in("type", types).eq("archived", false)
   if (!scope.all) q = q.in("system_id", [...scope.systems])
@@ -363,6 +378,8 @@ export async function serviceHistory(db: Db, scope: Scope, q: HistoryQuery) {
     }
   }
   const times = rows.map((r: any) => Date.parse(r.created_at))
+  // A web check's answers, counted by class: an average of 200 and 500 is neither.
+  const answers = cs.type === "web" || cs.type === "website" ? rows.map((r) => statusClass(r.data)) : []
   // The last N reports are their own window.
   const from = legacyLimit ? times[0] ?? 0 : explicit ? fromMs : now - windowMin * 60_000
   const to = legacyLimit ? (times.at(-1) ?? 0) + 1 : explicit ? toMs : now
@@ -383,6 +400,7 @@ export async function serviceHistory(db: Db, scope: Scope, q: HistoryQuery) {
     ...(Object.keys(ports).length
       ? { ports: placeAll(Object.entries(ports)), portTimes: Array.from({ length: n }, (_, i) => Math.round(from + ((i + 0.5) * (to - from)) / n)) }
       : {}),
+    ...(answers.length ? { statuses: countSlots(times, answers, from, to, n) } : {}),
     ...(tq.length
       ? {
         suspects: {
@@ -405,7 +423,7 @@ export async function cfHistory(db: Db, scope: Scope, id: string, range: string)
   const cs = await visibleState(db, scope, id)
   if (!cs) return { series: [] }
   const since = new Date(Date.now() - (CF_RANGE_DAYS[range] ?? 90) * 86_400_000).toISOString().slice(0, 10)
-  const { data } = await db.from("cf_zone_daily").select("day, requests, bandwidth, threats, uniques")
+  const { data } = await db.from("cf_zone_daily").select("day, requests, bandwidth, threats, uniques, status")
     .eq("unique_id", cs.unique_id).eq("system_id", cs.system_id).gte("day", since).order("day", { ascending: true }).limit(4000)
   return {
     series: (data || []).map((r: any) => ({
@@ -414,6 +432,7 @@ export async function cfHistory(db: Db, scope: Scope, id: string, range: string)
       bandwidth: Number(r.bandwidth) || 0,
       threats: Number(r.threats) || 0,
       uniques: Number(r.uniques) || 0,
+      ...(r.status ? { status: r.status } : {}),
     })),
   }
 }

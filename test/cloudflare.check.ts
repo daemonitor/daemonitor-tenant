@@ -112,7 +112,7 @@ assert.equal(day2.probes, 7)
   const at = (back: number) => new Date(Date.now() - back * 86_400_000).toISOString().slice(0, 10)
   const analytics = (requests: number) => ({
     summary: { totalRequests: requests }, zones: [{ raw: "x".repeat(5000) }],
-    timeseries: [2, 1, 0].map((b) => ({ timestamp: at(b), requests: b ? 50 : requests, bandwidth: 1, threats: 0, uniques: 1 })),
+    timeseries: [2, 1, 0].map((b) => ({ timestamp: at(b), requests: b ? 50 : requests, bandwidth: 1, threats: 0, uniques: 1, status: { '2xx': b ? 49 : requests, '5xx': 1 } })),
   })
   const send = (requests: number) => {
     const a = analytics(requests)
@@ -133,6 +133,8 @@ assert.equal(day2.probes, 7)
   const after = await days()
   assert.deepEqual(after.map((d: any) => d.requests), [50, 50, 20])
   assert.deepEqual(after.map((d: any) => d.updated_at === "before"), [true, true, false], "settled days are left alone")
+  const { data: codes } = await db.from("cf_zone_daily").select("status").eq("unique_id", "cf-domain-z9").order("day")
+  assert.deepEqual(codes.map((d: any) => d.status), [49, 49, 20].map((n) => ({ "2xx": n, "3xx": 0, "4xx": 0, "5xx": 1 })))
   // a missed or wrong day is repaired by the next push
   sql.exec("delete from cf_zone_daily where unique_id = 'cf-domain-z9' and day = ?", at(2))
   sql.exec("update cf_zone_daily set requests = 1 where unique_id = 'cf-domain-z9' and day = ?", at(1))

@@ -184,9 +184,9 @@ export function parseUptimeHours(v: string): number | null {
  * uptime in hours. Null for anything that isn't one number ("1.0.12", "DOWN").
  */
 export function chartValue(v: string): number | null {
-  const t = String(v).trim()
+  const t = String(v).trim().replace(/(?<=\d),(?=\d{3})/g, '')
   if (/^(\d+(\.\d+)?\s*[ydhm]\s*)+$/.test(t)) return parseUptimeHours(t)
-  const one = /^-?\d+(\.\d+)?(\s*([KMGT]i?B(\/s)?|B(\/s)?|ms|%|°C|rpm))?$/i.test(t)
+  const one = /^-?\d+(\.\d+)?(\s*([KMGT]i?B(\/s)?|B(\/s)?|ms|s|%|°C?|rpm|W|V|cores))?$/i.test(t)
   return one || /^\d+\/\d+$/.test(t) || /^(\d+(\.\d+)?\s+)+\d+(\.\d+)?$/.test(t) ? parseQuantity(t) : null
 }
 
@@ -205,4 +205,45 @@ export function gaugeMetrics(s: Service): Metric[] {
   if (!has('CPU')) extra.push({ label: 'CPU', value: `${Math.round(s.cpu)}%`, level: cpuLevel(s.cpu) })
   if (s.mem && !has('MEM') && !has('RAM')) extra.push({ label: 'MEM', value: `${Math.round(s.mem)}%`, level: memLevel(s.mem) })
   return [...extra, ...own]
+}
+
+/**
+ * The fleet views' live filter. Every whitespace-separated word must appear,
+ * case-insensitively, in one of the row's texts: its name, kind, badge,
+ * status, level, plus whatever the caller adds (host name, a group's members).
+ */
+export function matchesQuery(s: Pick<Service, 'name' | 'level'> & Partial<Service>, query: string, extra: string[] = []): boolean {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  if (!words.length) return true
+  const hay = [s.name, s.kindLabel, s.badge, s.statusWord, s.level, ...extra].filter(Boolean).join('\n').toLowerCase()
+  return words.every((w) => hay.includes(w))
+}
+
+const LEVEL_ORDER: Record<string, number> = { crit: 0, warn: 1, standby: 2, ok: 3 }
+/** How the fleet views order rows: worst first, or by name. */
+export const fleetOrder = (mode: 'severity' | 'name') => (a: Pick<Service, 'name' | 'level'>, b: Pick<Service, 'name' | 'level'>) =>
+  (mode === 'severity' ? (LEVEL_ORDER[a.level] ?? 4) - (LEVEL_ORDER[b.level] ?? 4) : 0) || a.name.localeCompare(b.name)
+
+/** Down or degraded. The adapter marks a service that stopped reporting crit, so it counts. Standby doesn't. */
+export const isIssue = (s: Pick<Service, 'level'>) => s.level === 'warn' || s.level === 'crit'
+
+/**
+ * `show: issues` on the fleet page. A group is kept for its broken members, and the
+ * search has to match one of those: a healthy member's name doesn't bring its group in.
+ * `textOf` is what else a service matches on (its host, the group it is shown under).
+ */
+export function issueMembers<T extends Service>(members: T[], query: string, textOf: (s: T) => string[] = () => []): T[] {
+  return members.filter((m) => isIssue(m) && matchesQuery(m, query, textOf(m)))
+}
+
+/** Two columns of about the same height, in order, where an item can be several rows tall. */
+export function splitByHeight<T>(list: T[], height: (item: T) => number): [T[], T[]] {
+  const half = list.reduce((n, item) => n + height(item), 0) / 2
+  let above = 0
+  const at = list.findIndex((item) => {
+    const past = above + height(item) / 2 > half
+    above += height(item)
+    return past
+  })
+  return at < 0 ? [list, []] : [list.slice(0, at), list.slice(at)]
 }

@@ -5,7 +5,7 @@ import assert from "node:assert/strict"
 import { freshSql } from "./sqlite"
 import { sqlClient } from "../server/fleet/db"
 import { scopeOf } from "../server/fleet/access"
-import { barSeries, cfHistory, clock, historyBatch, overviewHistory, probes, serviceHistory, systemEvents } from "../server/fleet/history"
+import { barSeries, cfHistory, clock, countSlots, historyBatch, overviewHistory, probes, serviceHistory, systemEvents } from "../server/fleet/history"
 
 const sql = freshSql()
 const db = sqlClient(sql)
@@ -28,7 +28,7 @@ for (let i = 0; i < 30; i++) {
   // cpu times grow by 100 per sample, 25 of it idle: 75% busy
   await row(A, "os", "os", { cpus: [{ times: { user: 75 * i, idle: 25 * i } }], totalmem: 100, available: 40, disks: [{ pct: 12 }, { pct: 71.6 }], network: { rxRate: 3, txRate: 4 } })
   await row(A, "docker-app", "docker", { containers: [{ name: "web", cpu: 1.5, mem: 100 }, { name: "db", cpu: 2.25, mem: 200 }] })
-  await row(B, "web-x", "web", { duration: 120.4 })
+  await row(B, "web-x", "web", { duration: 120.4, status: i === 29 ? 502 : i === 28 ? 0 : 200 })
   await row(B, "cf-domain-z", "cloudflare-domain", { domain: { trafficQuality: { suspectNetworks: { suspectShare: 0.25, suspects: [{ asn: 45102, share: 0.2 }] } } } })
 }
 await db.from("cf_zone_daily").insert({ system_id: B, unique_id: "cf-domain-z", day: new Date().toISOString().slice(0, 10), requests: 9, probes: 3, probe_paths: ["/xmlrpc.php"] })
@@ -68,6 +68,12 @@ assert.equal(osDetail.cpu.length, osDetail.mem.length, "os mem aligned to cpu")
 const zoneDetail: any = await serviceHistory(db, owner, { id: zone, range: "1h" })
 assert.deepEqual(Object.keys(zoneDetail.suspects.byAsn), ["45102"])
 assert.equal(zoneDetail.suspects.total.at(-1), 0.25)
+
+// A web check's answers are counted by class, never averaged.
+const webDetail: any = await serviceHistory(db, owner, { id: web, range: "1h" })
+const count = (k: string) => webDetail.statuses[k].reduce((t: number, v: number | null) => t + (v ?? 0), 0)
+assert.deepEqual(["2xx", "5xx", "none"].map(count), [28, 1, 1])
+assert.deepEqual(countSlots([5, 6, 95], ["2xx", "5xx", "2xx"], 0, 100, 3), { "2xx": [1, null, 1], "5xx": [1, null, 0] })
 
 // Readings on an even clock: ten slots of ten, averaged where two land in one.
 {
