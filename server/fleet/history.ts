@@ -417,7 +417,7 @@ export async function serviceHistory(db: Db, scope: Scope, q: HistoryQuery) {
 
 const CF_RANGE_DAYS: Record<string, number> = { "30d": 30, "90d": 90, "180d": 180, "1y": 365, "all": 3650 }
 
-/** clientstate/cf-history: a zone's accumulated daily traffic. */
+/** clientstate/cf-history: a zone's accumulated daily traffic, and its last 30 days by hostname. */
 export async function cfHistory(db: Db, scope: Scope, id: string, range: string) {
   if (!id) throw new HttpError(400, "Missing service id")
   const cs = await visibleState(db, scope, id)
@@ -425,7 +425,9 @@ export async function cfHistory(db: Db, scope: Scope, id: string, range: string)
   const since = new Date(Date.now() - (CF_RANGE_DAYS[range] ?? 90) * 86_400_000).toISOString().slice(0, 10)
   const { data } = await db.from("cf_zone_daily").select("day, requests, bandwidth, threats, uniques, status")
     .eq("unique_id", cs.unique_id).eq("system_id", cs.system_id).gte("day", since).order("day", { ascending: true }).limit(4000)
+  const { data: byHost } = await db.from("cf_zone_hosts").select("data").eq("unique_id", cs.unique_id).eq("system_id", cs.system_id).maybeSingle()
   return {
+    ...(byHost ? { hosts: byHost.data } : {}),
     series: (data || []).map((r: any) => ({
       timestamp: r.day,
       requests: Number(r.requests) || 0,

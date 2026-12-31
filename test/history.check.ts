@@ -105,6 +105,10 @@ assert.deepEqual(await serviceHistory(db, grp, { id: os, range: "1h" }), { cpu: 
 
 // zones: daily traffic and probes
 assert.equal((await cfHistory(db, owner, zone, "30d")).series[0].requests, 9)
+assert.equal("hosts" in (await cfHistory(db, owner, zone, "30d")), false, "nothing by hostname yet")
+await db.from("cf_zone_hosts").insert({ system_id: B, unique_id: "cf-domain-z", data: { rows: [{ host: "a.example.com" }] } })
+assert.equal((await cfHistory(db, owner, zone, "30d") as any).hosts.rows[0].host, "a.example.com")
+assert.deepEqual(await cfHistory(db, grp, zone, "30d"), { series: [] }, "not yours, no hostnames either")
 assert.deepEqual((await probes(db, owner)).rows.map((r: any) => [r.probes, r.paths]), [[3, ["/xmlrpc.php"]]])
 assert.deepEqual((await probes(db, grp)).rows, [], "the zone isn't in the grantee's group")
 

@@ -35,6 +35,10 @@ const TABLES: Record<string, string> = {
     system_id uuid !, unique_id text !, day text !, zone text,
     requests int ! =0, bandwidth int ! =0, threats int ! =0, uniques int ! =0,
     updated_at ts ! =now, probes int, probes_cms int, probes_served int, probe_paths json, status json`,
+  // Each zone's last 30 days by hostname, as the reporter last sent it. Apart
+  // from client_states so the board, history and live updates don't carry it.
+  cf_zone_hosts: `
+    system_id uuid !, unique_id text !, data json !, updated_at ts ! =now`,
   notifications: `
     id uuid !, user_id uuid !, system_id uuid, title text !, message text !,
     type text ! ='info', source text ='system', source_detail text,
@@ -104,6 +108,7 @@ const TABLES: Record<string, string> = {
 // targets or dedupe guards). The rest mirror the Postgres indexes reads use.
 const KEYS: Record<string, string> = {
   cf_zone_daily: "primary key (system_id, unique_id, day)",
+  cf_zone_hosts: "primary key (system_id, unique_id)",
   members: "unique (user_id), unique (email)",
 }
 
@@ -186,6 +191,8 @@ export const MIGRATIONS: string[][] = [
   V1,
   // Requests by status class for the day: {"2xx":n,...}.
   ["alter table cf_zone_daily add column status text"],
+  // A zone's traffic by hostname.
+  ["create table cf_zone_hosts (system_id text not null, unique_id text not null, data text not null, updated_at text not null default (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), primary key (system_id, unique_id))"],
 ]
 
 /** The schema TABLES describes, built fresh. Only for the check. */

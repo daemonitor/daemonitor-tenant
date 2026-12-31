@@ -152,11 +152,12 @@ const RETIRED = "retired"
  * reporter sends each zone's raw Cloudflare response twice, and the account row
  * carries it again on every push. Saving those with each report took a 116-zone
  * tenant 1 GB a day, against the 10 GB a Durable Object can hold. The totals
- * stay, and the daily numbers are in cf_zone_daily.
+ * stay, and the daily numbers are in cf_zone_daily. Traffic by hostname is a
+ * rolling 30 days in every report, so history leaves it out too.
  */
 export function historyData(type: string, data: any): any {
   if (type === "cloudflare-domain" && data?.domain) {
-    const { analytics, detailedAnalytics, ...domain } = data.domain
+    const { analytics, detailedAnalytics, hosts: _hosts, ...domain } = data.domain
     const summary = analytics?.summary || detailedAnalytics?.summary
     return { ...data, domain: summary ? { ...domain, analytics: { summary } } : domain }
   }
@@ -319,6 +320,7 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
         const historyRows: Record<string, unknown>[] = []
         const dailyRows = new Map<string, Record<string, unknown>>()
         const probeRows: Record<string, unknown>[] = []
+        const hostRows: Record<string, unknown>[] = []
         const alerts: Parameters<typeof notify>[1][] = []
         const toResolve: Record<string, string[]> = {}
         const resolve = (source: string, detail: string) => { (toResolve[source] ||= []).push(detail) }
@@ -709,6 +711,16 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
                     for (const kind of ['site', 'www']) if (site?.down !== kind) resolve('cloudflare-domain', `cf-${kind}:${domain.id}`)
                 }
 
+                // Traffic by hostname: the full figures go to their own table, and
+                // the record keeps the daily requests the SEO view reads.
+                const hosts = domain.hosts
+                if (Array.isArray(hosts?.rows)) {
+                    if (hosts.rows.some((r: any) => Array.isArray(r?.bytes))) {
+                        hostRows.push({ system_id: system.id, unique_id: domainUniqueId, data: hosts, updated_at: new Date().toISOString() })
+                    }
+                    domain.hosts = { ...hosts, rows: hosts.rows.map((r: any) => ({ host: r?.host, total: r?.total, daily: r?.daily })) }
+                }
+
                 // Create domain-specific data structure with proper nesting
                 const domainData = {
                     account: body.account,
@@ -805,11 +817,12 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
         const now = new Date().toISOString()
         // Each push repeats the last 30 days, and settled days do not change.
         const days = await changedDays(client, system.id, [...dailyRows.values()])
-        const [states, history, daily, probes] = await Promise.all([
+        const [states, history, daily, probes, byHost] = await Promise.all([
             stateRows.size ? client.from('client_states').upsert([...stateRows.values()], { onConflict: 'unique_id, system_id' }) : null,
             historyRows.length ? client.from('client_state_history').insert(historyRows) : null,
             days.length ? client.from('cf_zone_daily').upsert(days, { onConflict: 'system_id, unique_id, day' }) : null,
             probeRows.length ? client.from('cf_zone_daily').upsert(probeRows, { onConflict: 'system_id, unique_id, day' }) : null,
+            hostRows.length ? client.from('cf_zone_hosts').upsert(hostRows, { onConflict: 'system_id, unique_id' }) : null,
             client
                 .from('systems')
                 // os: a JSON object for Cloudflare systems.
@@ -822,6 +835,7 @@ export async function cloudflarePush(client: Db, ctx: FleetCtx, req: CloudflareP
         if (history?.error) console.error("cloudflare: history insert failed:", history.error.message)
         if (daily?.error) console.error("cloudflare: cf_zone_daily upsert failed:", daily.error.message)
         if (probes?.error) console.error("cloudflare: probe upsert failed:", probes.error.message)
+        if (byHost?.error) console.error("cloudflare: cf_zone_hosts upsert failed:", byHost.error.message)
         if (systemStatus !== "online") {
             // One open alert per severity for the account as a whole: the reason
             // text changes from push to push, so deduping on it would nag.
